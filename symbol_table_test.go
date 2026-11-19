@@ -18,13 +18,13 @@ const scopedProgram = `program hotdemo
 @ main :: || void:
 	frames: 0
 	x: 10
-	y: test|9|
-	print|x, y, frames|
+	y: test(9)
+	print(x, y, frames)
 $
 
 @ test ::|n:int| int:
 	y, x : 29, "test"
-	print|x, y|
+	print(x, y)
 	return 29
 $
 `
@@ -82,7 +82,7 @@ func TestMergedPackageTableKeepsScopes(t *testing.T) {
 
 func TestVariableTypeUsesExplicitReturnType(t *testing.T) {
 	st := buildTableFor(t, scopedProgram)
-	yLine := lineOf(t, scopedProgram, "y: test|9|")
+	yLine := lineOf(t, scopedProgram, "y: test(9)")
 
 	sym := st.LookupAtPosition("y", yLine, 2)
 	if sym == nil {
@@ -98,7 +98,7 @@ func TestVariableTypeUsesExplicitReturnType(t *testing.T) {
 // takes, and what TestLSPDiagnostics exercises.
 func TestPackageSymbolsResolveSiblingFunctions(t *testing.T) {
 	dir := t.TempDir()
-	mainSrc := "program example\n@ main :: || void:\n\tr: helper|1|\n\tprint|r|\n$\n"
+	mainSrc := "program example\n@ main :: || void:\n\tr: helper(1)\n\tprint(r)\n$\n"
 	helperSrc := "program example\n@ helper ::|a:int| int:\n\treturn a\n$\n"
 	mainPath := filepath.Join(dir, "program.ahoy")
 	if err := os.WriteFile(mainPath, []byte(mainSrc), 0644); err != nil {
@@ -152,7 +152,7 @@ $
 
 @ main :: || void:
 	OFFSET: int = 4
-	print|helper||
+	print|helper()
 $
 `
 	st := buildTableFor(t, src)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"ahoy"
@@ -185,277 +186,180 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 		}
 	}
 
-	// Check if we're after a dot (.) for method completion
-	isDotCompletion := false
-	beforePrefix := ""
-	beforePrefixType := "" // Track if we detected a literal type
-
+	// Compile-time namespaces: reflect, math, time, file, os, rand. These are
+	// not packages (no import), so they are handled here before general dot
+	// completion, which would otherwise look for a variable of that name.
 	if params.Position.Character > 0 {
-		// Look back from the prefix to find if there's a dot
 		checkPos := int(params.Position.Character) - len(prefix) - 1
 		if checkPos >= 0 && checkPos < len(currentLine) && currentLine[checkPos] == '.' {
-			// We're after a dot, find what's before it
 			identEnd := checkPos - 1
 			identStart := identEnd
+			for identStart >= 0 && (isIdentifierChar(rune(currentLine[identStart])) || currentLine[identStart] == '_') {
+				identStart--
+			}
+			identStart++
+			if identStart <= identEnd {
+				ns := currentLine[identStart : identEnd+1]
+				loadStdlib()
+				var nsItems []protocol.CompletionItem
+				matchedNamespace := false
 
-			// Check if it's a string literal (quoted)
-			if identEnd >= 0 && (currentLine[identEnd] == '"' || currentLine[identEnd] == '\'') {
-				quoteChar := currentLine[identEnd]
-				identStart = identEnd - 1
-				// Find the opening quote
-				for identStart >= 0 && currentLine[identStart] != quoteChar {
-					identStart--
-				}
-				if identStart >= 0 && currentLine[identStart] == quoteChar {
-					beforePrefix = currentLine[identStart : identEnd+1]
-					beforePrefixType = "string"
-					isDotCompletion = true
-				}
-			} else if identEnd >= 0 && currentLine[identEnd] == ']' {
-				// Check if it's an array literal [...]
-				bracketCount := 1
-				identStart = identEnd - 1
-				for identStart >= 0 && bracketCount > 0 {
-					if currentLine[identStart] == ']' {
-						bracketCount++
-					} else if currentLine[identStart] == '[' {
-						bracketCount--
+				if ns == "reflect" {
+					matchedNamespace = true
+					for _, name := range []string{"type_name", "field_count", "field_name", "field_type", "member_count", "member_name", "variant_count", "variant_name"} {
+						if prefix != "" && !strings.HasPrefix(name, prefix) {
+							continue
+						}
+						nsItems = append(nsItems, protocol.CompletionItem{
+							Label: name + "()", Kind: protocol.CompletionItemKindFunction,
+							Detail:     "compile-time reflection",
+							InsertText: name + "()",
+							FilterText: name,
+						})
 					}
-					identStart--
-				}
-				identStart++ // Move back to the '['
-				if identStart >= 0 && currentLine[identStart] == '[' {
-					beforePrefix = currentLine[identStart : identEnd+1]
-					beforePrefixType = "array"
-					isDotCompletion = true
-				}
-			} else if identEnd >= 0 && currentLine[identEnd] == '>' {
-				// Check if it's a dict literal <...>
-				angleCount := 1
-				identStart = identEnd - 1
-				for identStart >= 0 && angleCount > 0 {
-					if currentLine[identStart] == '>' {
-						angleCount++
-					} else if currentLine[identStart] == '<' {
-						angleCount--
+				} else if ahoy.IsStdlibNamespace(ns) {
+					matchedNamespace = true
+					for member, canonical := range ahoy.StdlibNamespaceMembers(ns) {
+						if prefix != "" && !strings.HasPrefix(member, prefix) {
+							continue
+						}
+						detail := "stdlib"
+						insert := member + "()"
+						// The generated reference now spells these as
+						// `file.copy|...|`, so the loader keys them by the
+						// member name. Older caches key by canonical name.
+						m, ok := stdlibMethods[member]
+						if !ok {
+							m, ok = stdlibMethods[canonical]
+						}
+						if !ok {
+							m, ok = stdlibMethods["builtin."+member]
+						}
+						if ok {
+							detail = fmt.Sprintf("%s -> %s", m.Params, m.ReturnType)
+							insert = member + callArgsFromStdlibParams(m.Params)
+						}
+						nsItems = append(nsItems, protocol.CompletionItem{
+							Label: member + "()", Kind: protocol.CompletionItemKindFunction,
+							Detail: detail, InsertText: insert, FilterText: member,
+						})
 					}
-					identStart--
 				}
-				identStart++ // Move back to the '<'
-				if identStart >= 0 && currentLine[identStart] == '<' {
-					beforePrefix = currentLine[identStart : identEnd+1]
-					beforePrefixType = "dict"
-					isDotCompletion = true
-				}
-			} else {
-				// It's an identifier, extract it
-				for identStart >= 0 && (isIdentifierChar(rune(currentLine[identStart])) || currentLine[identStart] == '_') {
-					identStart--
-				}
-				identStart++
-				if identStart <= identEnd {
-					beforePrefix = currentLine[identStart : identEnd+1]
-					isDotCompletion = true
+
+				if matchedNamespace {
+					sort.Slice(nsItems, func(i, j int) bool { return nsItems[i].Label < nsItems[j].Label })
+					// A known namespace must return only its own members even
+					// when the prefix matches none of them. Falling through
+					// used to dump every symbol in the program.
+					if nsItems == nil {
+						nsItems = []protocol.CompletionItem{}
+					}
+					return reply(ctx, protocol.CompletionList{IsIncomplete: false, Items: nsItems}, nil)
 				}
 			}
 		}
 	}
 
-	// If we're after a dot, provide completions based on the type
+	// Dot completion: resolve the full receiver expression, not just the
+	// identifier immediately before the dot. `fr.phys.` and `a.models[i].`
+	// used to look up "phys"/"i" as variables and return nothing.
+	isDotCompletion := false
+	dotPos := -1
+	if params.Position.Character > 0 {
+		checkPos := int(params.Position.Character) - len(prefix) - 1
+		if checkPos >= 0 && checkPos < len(currentLine) && currentLine[checkPos] == '.' {
+			isDotCompletion = true
+			dotPos = checkPos
+		}
+	}
+
 	if isDotCompletion {
-		// First check if we detected a literal type directly
-		if beforePrefixType == "string" {
-			// String literal methods
+		line0 := int(params.Position.Line)
+		recvExpr, _ := receiverExprBefore(currentLine, dotPos)
+		resolver := newMemberResolver(doc)
+
+		objectType := resolver.resolve(recvExpr, line0, int(params.Position.Character))
+		if objectType == "" && recvExpr != "" {
+			objectType = inferTypeFromExpression(doc, recvExpr, line0)
+		}
+
+		if objectType == "" {
+			// Unknown receiver: return an empty list instead of dumping every
+			// keyword, C symbol and local into the popup. A wrong-looking
+			// list is worse than no list; the user can still type the name.
+			return reply(ctx, protocol.CompletionList{IsIncomplete: false, Items: []protocol.CompletionItem{}}, nil)
+		}
+
+		key := normalizeTypeKey(objectType)
+
+		// Enum member access.
+		if enum, ok := resolver.enums[key]; ok {
+			for memberName, field := range enum.Fields {
+				if prefix != "" && !strings.HasPrefix(memberName, prefix) {
+					continue
+				}
+				items = append(items, protocol.CompletionItem{
+					Label:  memberName,
+					Kind:   protocol.CompletionItemKindEnumMember,
+					Detail: fmt.Sprintf("%s (%s)", enum.Name, field.Type),
+				})
+			}
+			return reply(ctx, protocol.CompletionList{IsIncomplete: false, Items: items}, nil)
+		}
+
+		// Is the receiver a type name (Assets.) or a value (a.)? Associated
+		// functions and static/nested members only make sense on a type.
+		// Only a bare identifier can name a type; `fr.phys` resolves to a
+		// struct type but is a value expression, not a type receiver.
+		isTypeReceiver := false
+		if isSimpleIdentText(recvExpr) {
+			if sym := resolver.lookupSymbolAt(recvExpr, line0, int(params.Position.Character)); sym != nil {
+				isTypeReceiver = sym.Kind == SymbolKindStruct
+			} else if _, ok := resolver.structs[key]; ok {
+				isTypeReceiver = true
+			}
+		}
+
+		if isTypeReceiver {
+			// Associated functions (@ Type.name) complete on the type.
+			items = addUserMethods(items, doc, objectType, prefix, true)
+			items = addTypeMemberCompletions(items, resolver, objectType, prefix)
+			return reply(ctx, protocol.CompletionList{IsIncomplete: false, Items: items}, nil)
+		}
+
+		// Built-in container/string methods first, so the most common methods
+		// appear at the top of the list, then user methods and struct fields.
+		switch builtinCategory(objectType) {
+		case "string":
 			items = addStringMethods(items, prefix)
-			items = addUserMethods(items, doc, "string", prefix, false)
-			return reply(ctx, protocol.CompletionList{IsIncomplete: false, Items: items}, nil)
-		} else if beforePrefixType == "array" {
-			// Array literal methods
+		case "array":
 			items = addArrayMethods(items, prefix)
-			items = addUserMethods(items, doc, "array", prefix, false)
-			return reply(ctx, protocol.CompletionList{IsIncomplete: false, Items: items}, nil)
-		} else if beforePrefixType == "dict" {
-			// Dict literal methods
+		case "dict":
 			items = addDictMethods(items, prefix)
-			items = addUserMethods(items, doc, "dict", prefix, false)
-			return reply(ctx, protocol.CompletionList{IsIncomplete: false, Items: items}, nil)
 		}
 
-		// Get symbol table to look up the type
-		// Use PackageSymbols if available (for multi-file packages), otherwise use regular SymbolTable
-		var symbolTable *SymbolTable
-		if doc.PackageSymbols != nil {
-			symbolTable = doc.PackageSymbols
-		} else if doc.SymbolTable != nil {
-			symbolTable = doc.SymbolTable
-		} else if doc.AST != nil {
-			symbolTable = BuildSymbolTable(doc.AST)
-			defer symbolTable.Clear()
+		items = addUserMethods(items, doc, objectType, prefix, false)
+
+		present := map[string]bool{}
+		for _, it := range items {
+			present[it.Label] = true
 		}
-
-		if symbolTable != nil {
-			// Look up the variable/identifier before the dot
-			if sym := symbolTable.Lookup(beforePrefix); sym != nil {
-				// Don't provide method completions for constants
-				if sym.Kind == SymbolKindConstant {
-					// Return empty completion list for constants
-					return reply(ctx, protocol.CompletionList{IsIncomplete: false, Items: []protocol.CompletionItem{}}, nil)
-				}
-
-				// Check type-specific completions first
-				// Check if it's a string type for string methods
-				if sym.Type == "string" {
-					items = addStringMethods(items, prefix)
-					items = addUserMethods(items, doc, sym.Type, prefix, false)
-					return reply(ctx, protocol.CompletionList{IsIncomplete: false, Items: items}, nil)
-				}
-
-				// Check if it's an array type for array methods (including typed arrays like array[string])
-				if sym.Type == "array" || strings.HasPrefix(sym.Type, "array[") || strings.HasPrefix(sym.Type, "array<") {
-					items = addArrayMethods(items, prefix)
-					items = addUserMethods(items, doc, sym.Type, prefix, false)
-					return reply(ctx, protocol.CompletionList{IsIncomplete: false, Items: items}, nil)
-				}
-
-				// Check if it's a dict type for dictionary methods (including typed dicts like dict<string,string>)
-				if sym.Type == "dict" || strings.HasPrefix(sym.Type, "dict<") || strings.HasPrefix(sym.Type, "dict[") {
-					items = addDictMethods(items, prefix)
-					items = addUserMethods(items, doc, sym.Type, prefix, false)
-					return reply(ctx, protocol.CompletionList{IsIncomplete: false, Items: items}, nil)
-				}
-
-				// Check if it's an enum type
-				if sym.Kind == SymbolKindEnum {
-					// Add enum member completions
-					for memberName, field := range sym.Fields {
-						if prefix == "" || strings.HasPrefix(memberName, prefix) {
-							// field.Type contains the enum value (or "auto")
-							detailText := fmt.Sprintf("enum %s", beforePrefix)
-							if field.Type != "" && field.Type != "auto" {
-								detailText = fmt.Sprintf("%s:%s %s", memberName, field.Type, detailText)
-							} else {
-								detailText = fmt.Sprintf("%s %s", memberName, detailText)
-							}
-
-							items = append(items, protocol.CompletionItem{
-								Label:  memberName,
-								Kind:   protocol.CompletionItemKindEnumMember,
-								Detail: detailText,
-							})
-						}
-					}
-					return reply(ctx, protocol.CompletionList{IsIncomplete: false, Items: items}, nil)
-				}
-
-				// Check if it's an object literal type
-				if sym.Type == "object" && sym.Fields != nil && len(sym.Fields) > 0 {
-					// Add object literal property completions
-					for fieldName, field := range sym.Fields {
-						if prefix == "" || strings.HasPrefix(fieldName, prefix) {
-							items = append(items, protocol.CompletionItem{
-								Label:  fieldName,
-								Kind:   protocol.CompletionItemKindProperty,
-								Detail: field.Type,
-							})
-						}
-					}
-
-					// Return early with object literal property completions
-					result := protocol.CompletionList{
-						IsIncomplete: false,
-						Items:        items,
-					}
-					return reply(ctx, result, nil)
-				}
-
-				// Check if it's a struct type (only after checking built-in types and object literals)
-				if sym.Kind == SymbolKindVariable || sym.Kind == SymbolKindConstant {
-					// Get struct fields based on the variable's type
-					fields := symbolTable.GetStructFields(sym.Type)
-
-					if fields != nil && len(fields) > 0 {
-						// Add struct field completions (exclude static fields and nested types - they must be accessed via StructType.#field or StructType.NestedType)
-						for fieldName, field := range fields {
-							// Skip static fields when completing on an instance variable
-							if field.IsStatic {
-								continue
-							}
-							// Skip nested types (they are accessed on the struct type, not instances)
-							if field.Fields != nil && len(field.Fields) > 0 {
-								continue
-							}
-							if prefix == "" || strings.HasPrefix(fieldName, prefix) {
-								items = append(items, protocol.CompletionItem{
-									Label:  fieldName,
-									Kind:   protocol.CompletionItemKindField,
-									Detail: field.Type,
-								})
-							}
-						}
-					}
-
-					// User-defined methods for the variable's type.
-					items = addUserMethods(items, doc, sym.Type, prefix, false)
-
-					// Return with struct field + method completions
-					result := protocol.CompletionList{
-						IsIncomplete: false,
-						Items:        items,
-					}
-					return reply(ctx, result, nil)
-				}
-
-				// Check if it's a struct type name (for static field access: StructType.#field and nested types)
-				if sym.Kind == SymbolKindStruct {
-					// Show static fields with # prefix and nested types
-					if sym.Fields != nil && len(sym.Fields) > 0 {
-						for fieldName, field := range sym.Fields {
-							// Show static fields for struct type completions
-							if field.IsStatic {
-								staticFieldName := "#" + fieldName
-								if prefix == "" || strings.HasPrefix(staticFieldName, prefix) || strings.HasPrefix(fieldName, prefix) {
-									detailText := fmt.Sprintf("static %s", field.Type)
-									items = append(items, protocol.CompletionItem{
-										Label:  staticFieldName,
-										Kind:   protocol.CompletionItemKindField,
-										Detail: detailText,
-									})
-								}
-							}
-							// Show nested types (fields that have their own fields are nested types)
-							if field.Fields != nil && len(field.Fields) > 0 {
-								if prefix == "" || strings.HasPrefix(fieldName, prefix) {
-									items = append(items, protocol.CompletionItem{
-										Label:  fieldName,
-										Kind:   protocol.CompletionItemKindStruct,
-										Detail: fmt.Sprintf("type %s.%s", sym.Name, fieldName),
-									})
-								}
-							}
-						}
-					}
-
-					// Associated functions (@ Type.name) complete on the type.
-					items = addUserMethods(items, doc, sym.Name, prefix, true)
-
-					// Return with static field, nested type and associated completions
-					result := protocol.CompletionList{
-						IsIncomplete: false,
-						Items:        items,
-					}
-					return reply(ctx, result, nil)
-				}
+		for _, f := range resolver.fieldsOf(objectType, false) {
+			if prefix != "" && !strings.HasPrefix(f.Name, prefix) {
+				continue
 			}
+			if present[f.Name] {
+				continue
+			}
+			present[f.Name] = true
+			items = append(items, protocol.CompletionItem{
+				Label:  f.Name,
+				Kind:   protocol.CompletionItemKindField,
+				Detail: f.Type,
+			})
 		}
-	}
 
-	// If dot completion but no type found, return empty (no fallback)
-	if isDotCompletion {
-		result := protocol.CompletionList{
-			IsIncomplete: false,
-			Items:        items,
-		}
-		return reply(ctx, result, nil)
+		return reply(ctx, protocol.CompletionList{IsIncomplete: false, Items: items}, nil)
 	}
 
 	// Add keyword completions (only if not dot completion)
@@ -470,7 +374,7 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 		"is", "not", "and", "or",
 		"break", "skip",
 		"true", "false",
-		"enum", "struct", "type",
+		"enum", "sum", "struct", "type", "reflect",
 		"int", "float", "string", "bool", "dict", "vector2", "color",
 		"f32", "buffer", "buffer_int", "grow", "to_bytes", "from_bytes", "from_bytes_int", "from_bytes_ok",
 		"sin", "cos", "tan", "asin", "acos", "atan", "atan2", "fmod", "ln", "exp", "time_now",
@@ -577,8 +481,27 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 			}
 		}
 
-		// Add variables in scope (including local variables)
-		visibleSymbols := symbolTable.GetVisibleSymbols(int(params.Position.Line) + 1)
+		// Add variables in scope (including local variables). Position-aware
+		// scoping only makes sense in the current file: the merged package
+		// table contains scopes from other files with overlapping line
+		// numbers, which used to surface another function's locals here.
+		visibleTable := doc.SymbolTable
+		if visibleTable == nil {
+			visibleTable = symbolTable
+		}
+		visibleSymbols := visibleTable.GetVisibleSymbols(int(params.Position.Line) + 1)
+		// Program-wide declarations still belong in the list even though
+		// their scopes are not used for position lookups.
+		if doc.PackageSymbols != nil && doc.PackageSymbols.GlobalScope != nil {
+			for name, sym := range doc.PackageSymbols.GlobalScope.Symbols {
+				if sym == nil || sym.Kind == SymbolKindVariable || sym.Kind == SymbolKindParameter {
+					continue
+				}
+				if _, exists := visibleSymbols[name]; !exists {
+					visibleSymbols[name] = sym
+				}
+			}
+		}
 		debugLog.Printf("Completion: Found %d visible symbols at line %d, prefix='%s'", len(visibleSymbols), int(params.Position.Line)+1, prefix)
 		for _, sym := range visibleSymbols {
 			if sym.Kind == SymbolKindVariable {
@@ -632,18 +555,6 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 			}
 		}
 
-		// Add union types
-		for _, sym := range symbolTable.GlobalScope.Symbols {
-			if sym.Kind == SymbolKindUnion {
-				if prefix == "" || strings.HasPrefix(sym.Name, prefix) {
-					items = append(items, protocol.CompletionItem{
-						Label:  sym.Name,
-						Kind:   protocol.CompletionItemKindClass,
-						Detail: fmt.Sprintf("union (%s)", strings.ReplaceAll(sym.Type, "|", ", ")),
-					})
-				}
-			}
-		}
 	}
 
 	// Add C header functions and enums
@@ -735,6 +646,23 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 		}
 	}
 
+	// Spell out the replacement range. Without an explicit TextEdit some
+	// clients replace more than the typed prefix (e.g. the preceding dot),
+	// which produced "s..camel_case" style inserts in Zed.
+	if prefix != "" && params.Position.Character >= uint32(len(prefix)) {
+		start := protocol.Position{Line: params.Position.Line, Character: params.Position.Character - uint32(len(prefix))}
+		end := params.Position
+		textEditRange := protocol.Range{Start: start, End: end}
+		for i := range items {
+			if items[i].TextEdit == nil {
+				items[i].TextEdit = &protocol.TextEdit{Range: textEditRange, NewText: items[i].InsertText}
+				if items[i].InsertText == "" {
+					items[i].TextEdit.NewText = items[i].Label
+				}
+			}
+		}
+	}
+
 	result := protocol.CompletionList{
 		IsIncomplete: false,
 		Items:        items,
@@ -745,6 +673,42 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 
 func isIdentifierChar(ch rune) bool {
 	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+}
+
+// callParams turns a pipe skeleton (|a, b|, ||) into the call form the
+// language actually uses: (a, b) / (). Completions used to insert the old
+// pipe form, which the editor then showed as `camel_case||`.
+func callParams(p string) string {
+	p = strings.TrimSpace(p)
+	if strings.HasPrefix(p, "|") && strings.HasSuffix(p, "|") && len(p) >= 2 {
+		p = strings.TrimSpace(p[1 : len(p)-1])
+	}
+	if p == "" {
+		return "()"
+	}
+	return "(" + p + ")"
+}
+
+// callArgsFromStdlibParams turns "x:float, y:int" into "(x, y)".
+func callArgsFromStdlibParams(params string) string {
+	params = strings.TrimSpace(params)
+	if params == "" {
+		return "()"
+	}
+	var names []string
+	for _, p := range strings.Split(params, ",") {
+		p = strings.TrimSpace(p)
+		if i := strings.Index(p, ":"); i >= 0 {
+			p = strings.TrimSpace(p[:i])
+		}
+		if p != "" {
+			names = append(names, p)
+		}
+	}
+	if len(names) == 0 {
+		return "()"
+	}
+	return "(" + strings.Join(names, ", ") + ")"
 }
 
 // Helper function to add string methods to completion items
@@ -782,7 +746,7 @@ func addStringMethods(items []protocol.CompletionItem, prefix string) []protocol
 				Kind:          protocol.CompletionItemKindMethod,
 				Detail:        method.detail,
 				Documentation: method.description,
-				InsertText:    method.label + method.params,
+				InsertText:    method.label + callParams(method.params),
 			})
 		}
 	}
@@ -811,7 +775,7 @@ func addArrayMethods(items []protocol.CompletionItem, prefix string) []protocol.
 		{"pick", "Pick random element", "Returns a random element from the array", "||"},
 		{"contains", "Check if contains", "Returns true if array contains element", "|element|"},
 		{"has", "Check if has element", "Returns true if array has the element", "|element|"},
-		{"sum", "Sum elements", "Returns the sum of all numeric elements", "||"},
+		{"total", "Sum elements", "Returns the sum of all numeric elements", "||"},
 		{"find", "Find element", "Returns index of element or -1", "|element|"},
 		{"filter", "Filter array", "Returns new array with elements matching condition", "|condition|"},
 		{"map", "Map array", "Returns new array with transformed elements", "|transform|"},
@@ -827,7 +791,7 @@ func addArrayMethods(items []protocol.CompletionItem, prefix string) []protocol.
 				Kind:          protocol.CompletionItemKindMethod,
 				Detail:        method.detail,
 				Documentation: method.description,
-				InsertText:    method.label + method.params,
+				InsertText:    method.label + callParams(method.params),
 			})
 		}
 	}
@@ -861,9 +825,47 @@ func addDictMethods(items []protocol.CompletionItem, prefix string) []protocol.C
 				Kind:          protocol.CompletionItemKindMethod,
 				Detail:        method.detail,
 				Documentation: method.description,
-				InsertText:    method.label + method.params,
+				InsertText:    method.label + callParams(method.params),
 			})
 		}
+	}
+	return items
+}
+
+// addTypeMemberCompletions adds the members reachable from a type name:
+// static fields (#name) and nested types. Instance fields are deliberately
+// excluded here; they belong on values.
+func addTypeMemberCompletions(items []protocol.CompletionItem, resolver *memberResolver, typeName, prefix string) []protocol.CompletionItem {
+	present := map[string]bool{}
+	for _, it := range items {
+		present[it.Label] = true
+	}
+	for _, f := range resolver.fieldsOf(typeName, true) {
+		if !f.IsStatic && !f.Nested {
+			continue
+		}
+		label := f.Name
+		detail := f.Type
+		kind := protocol.CompletionItemKindField
+		if f.IsStatic {
+			label = "#" + f.Name
+			detail = "static " + f.Type
+		} else {
+			kind = protocol.CompletionItemKindStruct
+			detail = fmt.Sprintf("type %s.%s", typeName, f.Name)
+		}
+		if prefix != "" && !strings.HasPrefix(label, prefix) && !strings.HasPrefix(f.Name, prefix) {
+			continue
+		}
+		if present[label] {
+			continue
+		}
+		present[label] = true
+		items = append(items, protocol.CompletionItem{
+			Label:  label,
+			Kind:   kind,
+			Detail: detail,
+		})
 	}
 	return items
 }
@@ -874,6 +876,10 @@ func addDictMethods(items []protocol.CompletionItem, prefix string) []protocol.C
 // associatedOnly is set, only @ T.name functions are listed (for Type.
 // completion); otherwise only receiver methods.
 func addUserMethods(items []protocol.CompletionItem, doc *Document, recvType string, prefix string, associatedOnly bool) []protocol.CompletionItem {
+	recvType = strings.TrimSpace(recvType)
+	for strings.HasSuffix(recvType, "*") {
+		recvType = strings.TrimSpace(strings.TrimSuffix(recvType, "*"))
+	}
 	recvType = ahoy.NormalizeReceiverType(recvType)
 	if recvType == "" {
 		return items
@@ -937,7 +943,7 @@ func addUserMethods(items []protocol.CompletionItem, doc *Document, recvType str
 			Label:      e.Info.Name,
 			Kind:       protocol.CompletionItemKindMethod,
 			Detail:     recvType + "." + detail,
-			InsertText: e.Info.Name + "|" + strings.Join(names, ", ") + "|",
+			InsertText: e.Info.Name + callParams("|"+strings.Join(names, ", ")+"|"),
 		})
 	}
 	return items

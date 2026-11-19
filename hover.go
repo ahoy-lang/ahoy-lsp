@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"ahoy"
@@ -19,8 +20,6 @@ func (s *Server) handleHover(ctx context.Context, reply jsonrpc2.Replier, req js
 		return reply(ctx, nil, nil)
 	}
 
-	debugLog.Printf("Hover request at line %d, char %d", params.Position.Line, params.Position.Character)
-
 	doc := s.getDocument(params.TextDocument.URI)
 	if doc == nil {
 		return reply(ctx, nil, nil)
@@ -31,44 +30,241 @@ func (s *Server) handleHover(ctx context.Context, reply jsonrpc2.Replier, req js
 		return reply(ctx, nil, nil)
 	}
 
-	// Validate position bounds
 	if int(params.Position.Line) < 0 || int(params.Position.Character) < 0 {
 		return reply(ctx, nil, nil)
 	}
 
-	// Check if hovering over $ (block end)
-	charAtPos := getCharAtPosition(doc, int(params.Position.Line), int(params.Position.Character))
-	if charAtPos == '$' {
-		// Find the matching block start
-		if blockStart := findBlockStart(doc, int(params.Position.Line)); blockStart != nil {
-			// Get the line content
+	hover := computeHover(doc, int(params.Position.Line), int(params.Position.Character))
+	if hover == nil {
+		return reply(ctx, nil, nil)
+	}
+	return reply(ctx, *hover, nil)
+}
+
+func makeHover(text string) *protocol.Hover {
+	return &protocol.Hover{
+		Contents: protocol.MarkupContent{Kind: protocol.Markdown, Value: text},
+	}
+}
+
+// computeHover builds the hover result for a document position. It is kept
+// separate from the JSON-RPC handler so hover behaviour is testable.
+func computeHover(doc *Document, line0, character int) *protocol.Hover {
+	if doc == nil || doc.Lines == nil || line0 < 0 || line0 >= len(doc.Lines) {
+		return nil
+	}
+	line := doc.Lines[line0]
+	if character < 0 || character > len(line) {
+		return nil
+	}
+
+	// Hovering a $ explains the block it closes.
+	if getCharAtPosition(doc, line0, character) == '$' {
+		if blockStart := findBlockStart(doc, line0); blockStart != nil {
 			startLine := int(blockStart.Range.Start.Line)
 			if startLine >= 0 && startLine < len(doc.Lines) {
 				lineContent := strings.TrimSpace(doc.Lines[startLine])
-				hoverText := fmt.Sprintf("**Block End**\n\nCloses block starting at line %d:\n```ahoy\n%s\n```", startLine+1, lineContent)
-
-				hover := protocol.Hover{
-					Contents: protocol.MarkupContent{
-						Kind:  protocol.Markdown,
-						Value: hoverText,
-					},
-				}
-				return reply(ctx, hover, nil)
+				return makeHover(fmt.Sprintf("**Block End**\n\nCloses block starting at line %d:\n```ahoy\n%s\n```", startLine+1, lineContent))
 			}
 		}
 	}
 
-	// Get the word at the cursor position
-	word := getWordAtPosition(doc, int(params.Position.Line), int(params.Position.Character))
+	word := getWordAtPosition(doc, line0, character)
 	if word == "" {
-		return reply(ctx, nil, nil)
+		return nil
 	}
-
 	debugLog.Printf("Hover word: %s", word)
 
-	// Check if it's a C function/enum/define
+	resolver := newMemberResolver(doc)
+
+	// Member access context: resolve the receiver expression, not just the
+	// identifier immediately before the dot. This makes a.play_scene_path,
+	// fr.phys and fr.phys.joint_anchor_y resolve through the struct types.
+	beforeCursor := line
+	if character < len(beforeCursor) {
+		beforeCursor = beforeCursor[:character]
+	}
+	if dotIdx := strings.LastIndex(beforeCursor, "."); dotIdx >= 0 {
+		exprPart := strings.TrimSpace(beforeCursor[:dotIdx])
+		objectType := resolver.resolve(exprPart, line0, character)
+		if objectType == "" {
+			if recv, _ := receiverExprBefore(line, dotIdx); recv != "" && recv != exprPart {
+				objectType = resolver.resolve(recv, line0, character)
+			}
+		}
+		if objectType == "" && exprPart != "" {
+			objectType = inferTypeFromExpression(doc, exprPart, line0)
+		}
+
+		if objectType != "" {
+			if f, ok := resolver.fieldInfo(objectType, word); ok {
+				return makeHover(fieldHoverText(f, objectType))
+			}
+			if m, ok := resolver.methodInfo(objectType, word); ok {
+				return makeHover(methodHoverText(m, objectType))
+			}
+			if category := builtinCategory(objectType); category != "" {
+				if text := getMethodHoverForCategory(word, category); text != "" {
+					return makeHover(text)
+				}
+			}
+			if enum, ok := resolver.enums[normalizeTypeKey(objectType)]; ok {
+				if f, exists := enum.Fields[word]; exists {
+					return makeHover(fmt.Sprintf("```ahoy\n%s\n```\n\n**Enum Member** `%s.%s`\n\nValue: `%s`", word, enum.Name, word, f.Type))
+				}
+			}
+		} else if exprPart != "" && ahoy.IsStdlibNamespace(exprPart) {
+			if text := namespaceMemberHover(exprPart, word); text != "" {
+				return makeHover(text)
+			}
+		}
+	}
+
+	// Current-file symbols first (parameters and locals included), then
+	// program-wide declarations.
+	if sym := resolver.lookupSymbolAt(word, line0, character); sym != nil {
+		return makeHover(buildHoverText(sym))
+	}
+
+	// C header symbols.
+	if text := cHeaderHoverText(doc, word); text != "" {
+		return makeHover(text)
+	}
+
+	// Built-ins and keywords.
+	if text := getBuiltinFunctionHover(word); text != "" {
+		return makeHover(text)
+	}
+	if looksLikeWhenFlag(line, word) {
+		return makeHover(buildFlagHover(word))
+	}
+	if text := getKeywordHover(word); text != "" {
+		return makeHover(text)
+	}
+	return nil
+}
+
+func fieldHoverText(f structFieldDecl, objectType string) string {
+	text := fmt.Sprintf("```ahoy\n%s: %s\n```\n\n", f.Name, f.Type)
+	if f.Nested {
+		text += fmt.Sprintf("**Nested Type** `%s.%s`\n\n", objectType, f.Name)
+	} else {
+		text += fmt.Sprintf("**Field** of `%s`\n\n", objectType)
+	}
+	if f.Line > 0 {
+		file := strings.TrimPrefix(string(f.URI), "file://")
+		if file != "" {
+			text += fmt.Sprintf("Defined at %s:%d", filepath.Base(file), f.Line)
+		} else {
+			text += fmt.Sprintf("Defined at line %d", f.Line)
+		}
+	}
+	return text
+}
+
+func methodHoverText(m methodDeclInfo, objectType string) string {
+	params := []string{}
+	recvName := "recv"
+	if m.node != nil && len(m.node.Children) > 0 && m.node.Children[0] != nil && len(m.node.Children[0].Children) > 0 {
+		if p := m.node.Children[0].Children[0]; p != nil && p.Value != "" {
+			recvName = p.Value
+		}
+	}
+	if m.sig != nil {
+		for i, p := range m.sig.Parameters {
+			if i == 0 && !m.info.Associated {
+				continue
+			}
+			ps := p.Name
+			if p.Type != "" && p.Type != "any" && p.Type != "generic" {
+				ps += ":" + p.Type
+			}
+			params = append(params, ps)
+		}
+	}
+	ret := firstReturn(m.sig)
+	if ret == "" {
+		ret = "void"
+	}
+	var text string
+	if m.info.Associated {
+		text = fmt.Sprintf("```ahoy\n@ %s.%s |%s| %s:\n```\n\n", objectType, m.info.Name, strings.Join(params, ", "), ret)
+		text += fmt.Sprintf("**Associated Function** `%s.%s`", objectType, m.info.Name)
+	} else {
+		text = fmt.Sprintf("```ahoy\n@ (%s %s) %s |%s| %s:\n```\n\n", recvName, objectType, m.info.Name, strings.Join(params, ", "), ret)
+		text += fmt.Sprintf("**Method** `%s.%s`", objectType, m.info.Name)
+	}
+	if m.node != nil && m.node.Line > 0 {
+		file := strings.TrimPrefix(string(m.uri), "file://")
+		if file != "" {
+			text += fmt.Sprintf("\n\nDefined at %s:%d", filepath.Base(file), m.node.Line)
+		} else {
+			text += fmt.Sprintf("\n\nDefined at line %d", m.node.Line)
+		}
+	}
+	return text
+}
+
+// namespaceMemberHover shows compile-time namespace members (math.sin,
+// reflect.member_count, ...). The reflect namespace folds at compile time and
+// has no stdlib entry.
+func namespaceMemberHover(namespace, word string) string {
+	if namespace == "reflect" {
+		switch word {
+		case "type_name":
+			return "```ahoy\nreflect.type_name(x)\n```\n\n**Compile-time reflection**: string type name of `x`."
+		case "field_count":
+			return "```ahoy\nreflect.field_count(T)\n```\n\n**Compile-time reflection**: number of fields in struct `T`."
+		case "field_name":
+			return "```ahoy\nreflect.field_name(T, i)\n```\n\n**Compile-time reflection**: name of field `i` in declaration order."
+		case "field_type":
+			return "```ahoy\nreflect.field_type(T, i)\n```\n\n**Compile-time reflection**: declared type of field `i`."
+		case "member_count":
+			return "```ahoy\nreflect.member_count(E)\n```\n\n**Compile-time reflection**: number of members in enum `E`."
+		case "member_name":
+			return "```ahoy\nreflect.member_name(E, i)\n```\n\n**Compile-time reflection**: member `i` of enum `E`."
+		case "variant_count":
+			return "```ahoy\nreflect.variant_count(S)\n```\n\n**Compile-time reflection**: number of variants in sum `S`."
+		case "variant_name":
+			return "```ahoy\nreflect.variant_name(S, i)\n```\n\n**Compile-time reflection**: variant `i` of sum `S`."
+		}
+		return ""
+	}
+	canonical, ok := ahoy.StdlibNamespaceFunction(namespace, word)
+	if !ok {
+		return ""
+	}
+	loadStdlib()
+	text := ""
+	if m, found := stdlibMethods["builtin."+word]; found {
+		text = fmt.Sprintf("```ahoy\n%s.%s|%s| -> %s\n```\n\n", namespace, word, m.Params, m.ReturnType)
+	} else if m, found := stdlibMethods[canonical]; found {
+		text = fmt.Sprintf("```ahoy\n%s.%s|%s| -> %s\n```\n\n", namespace, word, m.Params, m.ReturnType)
+	} else {
+		text = fmt.Sprintf("```ahoy\n%s.%s(...)\n```\n\n", namespace, word)
+	}
+	text += fmt.Sprintf("**Stdlib Function** (namespace `%s`)", namespace)
+	return text
+}
+
+func buildFlagHover(flag string) string {
+	switch flag {
+	case "RELEASE":
+		return "```ahoy\nwhen RELEASE then\n```\n\n**Built-in build flag** `RELEASE`\n\nSet by the compiler's `-release` option. It is not declared in Ahoy source, so it has no source definition; dev builds simply do not see it."
+	case "WINDOWS", "LINUX", "MACOS", "WEB", "POSIX", "UNIX":
+		return fmt.Sprintf("```ahoy\nwhen %s then\n```\n\n**Built-in platform flag** `%s`\n\nProvided automatically from the build target.", flag, flag)
+	}
+	return fmt.Sprintf("```ahoy\nwhen %s then\n```\n\n**Build flag** `%s`\n\nPass `-D %s` on the compiler command line, or add it to the build script.", flag, flag, flag)
+}
+
+// cHeaderHoverText mirrors the C-header hover descriptions that predate the
+// type resolver. It only runs after Ahoy symbols missed, so a user-defined
+// name always wins over a same-named C symbol.
+func cHeaderHoverText(doc *Document, word string) string {
+	if doc == nil || word == "" {
+		return ""
+	}
 	if doc.CHeaderGlobal != nil {
-		// Check C functions
 		for cFuncName, cFunc := range doc.CHeaderGlobal.Functions {
 			if ahoy.PascalToSnake(cFuncName) == word {
 				paramList := ""
@@ -81,89 +277,37 @@ func (s *Server) handleHover(ctx context.Context, reply jsonrpc2.Replier, req js
 						paramList += " " + param.Name
 					}
 				}
-
-				hoverText := fmt.Sprintf("```c\n%s %s(%s)\n```\n\n", cFunc.ReturnType, cFuncName, paramList)
-				hoverText += fmt.Sprintf("**C Function** from imported header\n\n")
-				hoverText += fmt.Sprintf("Call as: `%s|...|`", word)
-
-				hover := protocol.Hover{
-					Contents: protocol.MarkupContent{
-						Kind:  protocol.Markdown,
-						Value: hoverText,
-					},
-				}
-				return reply(ctx, hover, nil)
+				return fmt.Sprintf("```c\n%s %s(%s)\n```\n\n**C Function** from imported header\n\nCall as: `%s(...)`", cFunc.ReturnType, cFuncName, paramList, word)
 			}
-		}
-
-		// Check C enum VALUES (not enum names)
-		foundEnumValue := false
-		var enumValueInfo struct {
-			value    int
-			enumName string
 		}
 		for enumName, cEnum := range doc.CHeaderGlobal.Enums {
 			if value, ok := cEnum.Values[word]; ok {
-				foundEnumValue = true
-				enumValueInfo.value = value
-				enumValueInfo.enumName = enumName
-				break
+				return fmt.Sprintf("```c\n%s\n```\n\n**C Enum Value** from %s\n\nValue: `%d`", word, enumName, value)
 			}
 		}
-
-		if foundEnumValue {
-			hoverText := fmt.Sprintf("```c\n%s\n```\n\n", word)
-			hoverText += fmt.Sprintf("**C Enum Value** from %s\n\n", enumValueInfo.enumName)
-			hoverText += fmt.Sprintf("Value: `%d`", enumValueInfo.value)
-
-			hover := protocol.Hover{
-				Contents: protocol.MarkupContent{
-					Kind:  protocol.Markdown,
-					Value: hoverText,
-				},
-			}
-			return reply(ctx, hover, nil)
-		}
-
-		// Check C defines
 		if cDefine, ok := doc.CHeaderGlobal.Defines[word]; ok {
-			hoverText := fmt.Sprintf("```c\n#define %s %s\n```\n\n", word, cDefine.Value)
-			hoverText += "**C Define** from imported header"
-
-			hover := protocol.Hover{
-				Contents: protocol.MarkupContent{
-					Kind:  protocol.Markdown,
-					Value: hoverText,
-				},
-			}
-			return reply(ctx, hover, nil)
+			return fmt.Sprintf("```c\n#define %s %s\n```\n\n**C Define** from imported header", word, cDefine.Value)
 		}
-
-		// Check C structs (exact case)
 		for structName, cStruct := range doc.CHeaderGlobal.Structs {
 			if structName == word {
-				hoverText := fmt.Sprintf("```c\ntypedef struct %s {\n", structName)
+				text := fmt.Sprintf("```c\ntypedef struct %s {\n", structName)
 				for _, field := range cStruct.Fields {
-					hoverText += fmt.Sprintf("    %s %s;\n", field.Type, field.Name)
+					text += fmt.Sprintf("    %s %s;\n", field.Type, field.Name)
 				}
-				hoverText += fmt.Sprintf("} %s;\n```\n\n", structName)
-				hoverText += fmt.Sprintf("**C Struct** from imported header\n\n")
-				hoverText += fmt.Sprintf("Use as: `%s<field1: val1, field2: val2>`", word)
-
-				hover := protocol.Hover{
-					Contents: protocol.MarkupContent{
-						Kind:  protocol.Markdown,
-						Value: hoverText,
-					},
-				}
-				return reply(ctx, hover, nil)
+				text += "} " + structName + ";\n```\n\n**C Struct** from imported header\n\nUse as: `" + word + "{...}`"
+				return text
+			}
+		}
+		if doc.CHeaderGlobal.Typedefs != nil {
+			if td, ok := doc.CHeaderGlobal.Typedefs[word]; ok {
+				return fmt.Sprintf("```c\ntypedef %s %s;\n```\n\n**C Typedef** from imported header", td.BaseType, word)
 			}
 		}
 	}
-
-	// Check namespaced C headers
 	for _, headerInfo := range doc.CHeaders {
-		// Check functions
+		if headerInfo == nil {
+			continue
+		}
 		for cFuncName, cFunc := range headerInfo.Functions {
 			if ahoy.PascalToSnake(cFuncName) == word {
 				paramList := ""
@@ -176,254 +320,44 @@ func (s *Server) handleHover(ctx context.Context, reply jsonrpc2.Replier, req js
 						paramList += " " + param.Name
 					}
 				}
-
-				hoverText := fmt.Sprintf("```c\n%s %s(%s)\n```\n\n", cFunc.ReturnType, cFuncName, paramList)
-				hoverText += "**C Function** from namespaced import\n\n"
-				hoverText += fmt.Sprintf("Call as: `%s|...|`", word)
-
-				hover := protocol.Hover{
-					Contents: protocol.MarkupContent{
-						Kind:  protocol.Markdown,
-						Value: hoverText,
-					},
-				}
-				return reply(ctx, hover, nil)
+				return fmt.Sprintf("```c\n%s %s(%s)\n```\n\n**C Function** from namespaced import\n\nCall as: `%s(...)`", cFunc.ReturnType, cFuncName, paramList, word)
 			}
 		}
-
-		// Check enums
 		if cEnum, ok := headerInfo.Enums[word]; ok {
-			hoverText := fmt.Sprintf("```c\n%s\n```\n\n", word)
-			hoverText += "**C Enum** from namespaced import\n\n"
+			text := fmt.Sprintf("```c\n%s\n```\n\n**C Enum** from namespaced import", word)
 			if len(cEnum.Values) > 0 {
-				hoverText += "Values: "
+				text += "\n\nValues: "
 				first := true
 				for name := range cEnum.Values {
 					if !first {
-						hoverText += ", "
+						text += ", "
 					}
-					hoverText += fmt.Sprintf("`%s`", name)
+					text += "`" + name + "`"
 					first = false
 				}
 			}
-
-			hover := protocol.Hover{
-				Contents: protocol.MarkupContent{
-					Kind:  protocol.Markdown,
-					Value: hoverText,
-				},
-			}
-			return reply(ctx, hover, nil)
+			return text
 		}
-
-		// Check defines
 		if cDefine, ok := headerInfo.Defines[word]; ok {
-			hoverText := fmt.Sprintf("```c\n#define %s %s\n```\n\n", word, cDefine.Value)
-			hoverText += "**C Define** from namespaced import"
-
-			hover := protocol.Hover{
-				Contents: protocol.MarkupContent{
-					Kind:  protocol.Markdown,
-					Value: hoverText,
-				},
-			}
-			return reply(ctx, hover, nil)
+			return fmt.Sprintf("```c\n#define %s %s\n```\n\n**C Define** from namespaced import", word, cDefine.Value)
 		}
-
-		// Check structs
 		for structName, cStruct := range headerInfo.Structs {
 			if structName == word {
-				hoverText := fmt.Sprintf("```c\ntypedef struct %s {\n", structName)
+				text := fmt.Sprintf("```c\ntypedef struct %s {\n", structName)
 				for _, field := range cStruct.Fields {
-					hoverText += fmt.Sprintf("    %s %s;\n", field.Type, field.Name)
+					text += fmt.Sprintf("    %s %s;\n", field.Type, field.Name)
 				}
-				hoverText += fmt.Sprintf("} %s;\n```\n\n", structName)
-				hoverText += "**C Struct** from namespaced import\n\n"
-				hoverText += fmt.Sprintf("Use as: `%s<field1: val1, field2: val2>`", word)
-
-				hover := protocol.Hover{
-					Contents: protocol.MarkupContent{
-						Kind:  protocol.Markdown,
-						Value: hoverText,
-					},
-				}
-				return reply(ctx, hover, nil)
+				text += "} " + structName + ";\n```\n\n**C Struct** from namespaced import"
+				return text
+			}
+		}
+		if headerInfo.Typedefs != nil {
+			if td, ok := headerInfo.Typedefs[word]; ok {
+				return fmt.Sprintf("```c\ntypedef %s %s;\n```\n\n**C Typedef** from namespaced import", td.BaseType, word)
 			}
 		}
 	}
-
-	// Check if it's a built-in function
-	if hoverText := getBuiltinFunctionHover(word); hoverText != "" {
-		hover := protocol.Hover{
-			Contents: protocol.MarkupContent{
-				Kind:  protocol.Markdown,
-				Value: hoverText,
-			},
-		}
-		return reply(ctx, hover, nil)
-	}
-
-	// Check if it's a built-in method (array, dict, or string)
-	if hoverText := getMethodHover(word); hoverText != "" {
-		hover := protocol.Hover{
-			Contents: protocol.MarkupContent{
-				Kind:  protocol.Markdown,
-				Value: hoverText,
-			},
-		}
-		return reply(ctx, hover, nil)
-	}
-
-	// Check if hovering over a struct field (e.g., .suit in card_grid[0][0].suit)
-	if int(params.Position.Line) < len(doc.Lines) {
-		line := doc.Lines[int(params.Position.Line)]
-		charPos := int(params.Position.Character)
-
-		if charPos > 0 && charPos <= len(line) {
-			beforeCursor := line[:charPos]
-			if dotIdx := strings.LastIndex(beforeCursor, "."); dotIdx >= 0 {
-				exprPart := strings.TrimSpace(beforeCursor[:dotIdx])
-
-				// Infer the type of the expression before the dot
-				var objectType string
-				if doc.AST != nil {
-					objectType = inferTypeFromExpression(doc, exprPart, int(params.Position.Line))
-				}
-
-				// Fallback to simple variable lookup
-				if objectType == "" {
-					objectName := ""
-					for i := len(exprPart) - 1; i >= 0; i-- {
-						ch := exprPart[i]
-						if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
-							continue
-						}
-						objectName = exprPart[i+1:]
-						break
-					}
-					if objectName == "" && len(exprPart) > 0 {
-						objectName = exprPart
-					}
-
-					if doc.SymbolTable != nil {
-						if sym := doc.SymbolTable.Lookup(objectName); sym != nil {
-							objectType = sym.Type
-						}
-					}
-				}
-
-				// If we found the type, show struct field info
-				if objectType != "" {
-					// Check user-defined structs
-					if doc.AST != nil {
-						structDef := findStructDefinition(doc.AST, objectType)
-						if structDef != nil && structDef.Children != nil {
-							for _, typeNode := range structDef.Children {
-								if typeNode.Type == ahoy.NODE_TYPE {
-									for _, fieldNode := range typeNode.Children {
-										if fieldNode.Type == ahoy.NODE_IDENTIFIER && fieldNode.Value == word {
-											// Found the field - show hover info
-											fieldType := "unknown"
-											if typeNode.DataType != "" {
-												fieldType = typeNode.DataType
-											}
-
-											hoverText := fmt.Sprintf("```ahoy\n%s: %s\n```\n\n", word, fieldType)
-											hoverText += fmt.Sprintf("**Struct Field** of `%s`\n\n", objectType)
-											hoverText += fmt.Sprintf("Defined at line %d", fieldNode.Line)
-
-											hover := protocol.Hover{
-												Contents: protocol.MarkupContent{
-													Kind:  protocol.Markdown,
-													Value: hoverText,
-												},
-											}
-											return reply(ctx, hover, nil)
-										}
-									}
-								}
-							}
-						}
-					}
-
-					// Check C header structs
-					if doc.CHeaderGlobal != nil {
-						for structName, cStruct := range doc.CHeaderGlobal.Structs {
-							if structName == objectType {
-								for _, fieldInfo := range cStruct.Fields {
-									if fieldInfo.Name == word {
-										hoverText := fmt.Sprintf("```c\n%s %s;\n```\n\n", fieldInfo.Type, word)
-										hoverText += fmt.Sprintf("**C Struct Field** of `%s`", structName)
-
-										hover := protocol.Hover{
-											Contents: protocol.MarkupContent{
-												Kind:  protocol.Markdown,
-												Value: hoverText,
-											},
-										}
-										return reply(ctx, hover, nil)
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-
-	// Look up Ahoy symbol in the symbol table
-	// Use PackageSymbols if available (for multi-file packages), otherwise use regular SymbolTable
-	var symbolTable *SymbolTable
-	if doc.PackageSymbols != nil {
-		symbolTable = doc.PackageSymbols
-	} else {
-		symbolTable = doc.SymbolTable
-	}
-
-	if symbolTable != nil {
-		// Use LookupAtPosition to find symbols in the correct scope (including function-local variables)
-		symbol := symbolTable.LookupAtPosition(word, int(params.Position.Line)+1, int(params.Position.Character))
-		debugLog.Printf("Hover: Looking for '%s' at line %d - found: %v", word, int(params.Position.Line)+1, symbol != nil)
-		if symbol == nil {
-			debugLog.Printf("Hover: Symbol '%s' not found in symbol table", word)
-			// Check if it's a keyword
-			if hoverText := getKeywordHover(word); hoverText != "" {
-				hover := protocol.Hover{
-					Contents: protocol.MarkupContent{
-						Kind:  protocol.Markdown,
-						Value: hoverText,
-					},
-				}
-				return reply(ctx, hover, nil)
-			}
-			return reply(ctx, nil, nil)
-		}
-
-		// Build hover content
-		hoverText := buildHoverText(symbol)
-
-		hover := protocol.Hover{
-			Contents: protocol.MarkupContent{
-				Kind:  protocol.Markdown,
-				Value: hoverText,
-			},
-			Range: &protocol.Range{
-				Start: protocol.Position{
-					Line:      uint32(symbol.Line - 1),
-					Character: uint32(symbol.Column),
-				},
-				End: protocol.Position{
-					Line:      uint32(symbol.Line - 1),
-					Character: uint32(symbol.Column + len(symbol.Name)),
-				},
-			},
-		}
-
-		return reply(ctx, hover, nil)
-	}
-
-	return reply(ctx, nil, nil)
+	return ""
 }
 
 func buildHoverText(symbol *Symbol) string {
@@ -483,12 +417,6 @@ func buildHoverText(symbol *Symbol) string {
 		text = fmt.Sprintf("```ahoy\nalias %s: %s\n```\n\n", symbol.Name, symbol.Type)
 		text += fmt.Sprintf("**Type Alias** `%s`\n\n", symbol.Name)
 		text += fmt.Sprintf("Aliased type: `%s`\n\n", symbol.Type)
-		text += fmt.Sprintf("Defined at line %d", symbol.Line)
-
-	case SymbolKindUnion:
-		text = fmt.Sprintf("```ahoy\nunion %s: %s\n```\n\n", symbol.Name, strings.ReplaceAll(symbol.Type, "|", ", "))
-		text += fmt.Sprintf("**Union Type** `%s`\n\n", symbol.Name)
-		text += fmt.Sprintf("Accepts types: `%s`\n\n", strings.ReplaceAll(symbol.Type, "|", "`, `"))
 		text += fmt.Sprintf("Defined at line %d", symbol.Line)
 
 	case SymbolKindEnum:
@@ -678,29 +606,29 @@ func getBuiltinFunctionHover(funcName string) string {
 		"ahoy_json_get_index": "**ahoy_json_get_index** - Get element from JSON array\n\nSyntax: `elem : ahoy_json_get_index|json_arr, index|`\n\nNote: Usually used automatically with array access: `json.arr[0]`",
 		"log":                 "**log** - Log message to file with timestamp\n\nSyntax: `log|message, file_path|`\n\nExample:\n```ahoy\nlog|\"Application started\", \"app.log\"|\nlog|\"Error occurred\", \"errors.log\"|\n```\n\nThe log function:\n- Creates the file if it doesn't exist\n- Appends to existing files\n- Automatically adds timestamp to each entry\n- Useful for debugging and monitoring",
 		"panic":               "**panic** - Print error message and exit program\n\nSyntax: `panic|error_message|`\n\nExample:\n```ahoy\nif file_not_found then\n    panic|\"Critical error: config.json not found\"|\n$\n```\n\nThe panic function:\n- Prints the error message to stderr with \"PANIC:\" prefix\n- Immediately exits the program with code 1\n- Useful for unrecoverable errors",
-		"path_join": "**path_join** - Join two path parts\n\nSyntax: `path_join|a, b|`\n\nReturns: Joined path with exactly one separator",
-		"path_parent": "**path_parent** - One directory up\n\nSyntax: `path_parent|path|`\n\nReturns: Parent directory ('a/b/c' -> 'a/b')",
-		"path_name": "**path_name** - Final path component\n\nSyntax: `path_name|path|`\n\nReturns: File or directory name",
-		"path_ends_with": "**path_ends_with** - Suffix check\n\nSyntax: `path_ends_with|path, suffix|`\n\nReturns: Boolean",
-		"fs_exists": "**fs_exists** - Path exists\n\nSyntax: `fs_exists|path|`\n\nReturns: Boolean",
-		"fs_is_dir": "**fs_is_dir** - Is directory\n\nSyntax: `fs_is_dir|path|`\n\nReturns: Boolean",
-		"fs_mkdir": "**fs_mkdir** - Create one directory\n\nSyntax: `fs_mkdir|path|`\n\nReturns: Boolean",
-		"fs_mkdirp": "**fs_mkdirp** - Create directories\n\nSyntax: `fs_mkdirp|path|`\n\nReturns: Boolean (like mkdir -p)",
-		"fs_write": "**fs_write** - Write text file\n\nSyntax: `fs_write|path, text|`\n\nReturns: Boolean",
-		"fs_remove": "**fs_remove** - Remove file or empty directory\n\nSyntax: `fs_remove|path|`\n\nReturns: Boolean",
-		"fs_copy": "**fs_copy** - Copy file\n\nSyntax: `fs_copy|src, dst|`\n\nReturns: Boolean",
-		"fs_rename": "**fs_rename** - Rename or move\n\nSyntax: `fs_rename|from, to|`\n\nReturns: Boolean",
-		"fs_list": "**fs_list** - List directory\n\nSyntax: `names: fs_list|dir|`\n\nReturns: Sorted entry names (directories first)",
-		"fs_mtime": "**fs_mtime** - Modification time\n\nSyntax: `fs_mtime|path|`\n\nReturns: Seconds since epoch, 0 when unknown",
-		"fs_read_text": "**fs_read_text** - Read whole text file\n\nSyntax: `fs_read_text|path|`\n\nReturns: Contents, or '' when missing",
-		"clock_string": "**clock_string** - Wall-clock time\n\nSyntax: `clock_string||`\n\nReturns: Local time as HH:MM:SS",
-		"clock_ms": "**clock_ms** - Monotonic milliseconds\n\nSyntax: `clock_ms||`\n\nReturns: Float ms since an arbitrary point",
-		"cwd": "**cwd** - Working directory\n\nSyntax: `cwd||`\n\nReturns: Current directory path",
-		"exe_dir": "**exe_dir** - Program directory\n\nSyntax: `exe_dir||`\n\nReturns: Folder holding the running program",
-		"spawn_detached": "**spawn_detached** - Launch detached process\n\nSyntax: `pid: spawn_detached|cmd|`\n\nReturns: Child pid, or -1 (Unix only)",
-		"pid_alive": "**pid_alive** - Is detached child running\n\nSyntax: `pid_alive|pid|`\n\nReturns: Boolean",
-		"proc_kill": "**proc_kill** - Terminate detached child\n\nSyntax: `proc_kill|pid|`\n\nReturns: Boolean",
-		"open_folder": "**open_folder** - Reveal in file manager\n\nSyntax: `open_folder|path|`\n\nReturns: Boolean",
+		"path_join":           "**path_join** - Join two path parts\n\nSyntax: `path_join|a, b|`\n\nReturns: Joined path with exactly one separator",
+		"path_parent":         "**path_parent** - One directory up\n\nSyntax: `path_parent|path|`\n\nReturns: Parent directory ('a/b/c' -> 'a/b')",
+		"path_name":           "**path_name** - Final path component\n\nSyntax: `path_name|path|`\n\nReturns: File or directory name",
+		"path_ends_with":      "**path_ends_with** - Suffix check\n\nSyntax: `path_ends_with|path, suffix|`\n\nReturns: Boolean",
+		"fs_exists":           "**fs_exists** - Path exists\n\nSyntax: `fs_exists|path|`\n\nReturns: Boolean",
+		"fs_is_dir":           "**fs_is_dir** - Is directory\n\nSyntax: `fs_is_dir|path|`\n\nReturns: Boolean",
+		"fs_mkdir":            "**fs_mkdir** - Create one directory\n\nSyntax: `fs_mkdir|path|`\n\nReturns: Boolean",
+		"fs_mkdirp":           "**fs_mkdirp** - Create directories\n\nSyntax: `fs_mkdirp|path|`\n\nReturns: Boolean (like mkdir -p)",
+		"fs_write":            "**fs_write** - Write text file\n\nSyntax: `fs_write|path, text|`\n\nReturns: Boolean",
+		"fs_remove":           "**fs_remove** - Remove file or empty directory\n\nSyntax: `fs_remove|path|`\n\nReturns: Boolean",
+		"fs_copy":             "**fs_copy** - Copy file\n\nSyntax: `fs_copy|src, dst|`\n\nReturns: Boolean",
+		"fs_rename":           "**fs_rename** - Rename or move\n\nSyntax: `fs_rename|from, to|`\n\nReturns: Boolean",
+		"fs_list":             "**fs_list** - List directory\n\nSyntax: `names: fs_list|dir|`\n\nReturns: Sorted entry names (directories first)",
+		"fs_mtime":            "**fs_mtime** - Modification time\n\nSyntax: `fs_mtime|path|`\n\nReturns: Seconds since epoch, 0 when unknown",
+		"fs_read_text":        "**fs_read_text** - Read whole text file\n\nSyntax: `fs_read_text|path|`\n\nReturns: Contents, or '' when missing",
+		"clock_string":        "**clock_string** - Wall-clock time\n\nSyntax: `clock_string||`\n\nReturns: Local time as HH:MM:SS",
+		"clock_ms":            "**clock_ms** - Monotonic milliseconds\n\nSyntax: `clock_ms||`\n\nReturns: Float ms since an arbitrary point",
+		"cwd":                 "**cwd** - Working directory\n\nSyntax: `cwd||`\n\nReturns: Current directory path",
+		"exe_dir":             "**exe_dir** - Program directory\n\nSyntax: `exe_dir||`\n\nReturns: Folder holding the running program",
+		"spawn_detached":      "**spawn_detached** - Launch detached process\n\nSyntax: `pid: spawn_detached|cmd|`\n\nReturns: Child pid, or -1 (Unix only)",
+		"pid_alive":           "**pid_alive** - Is detached child running\n\nSyntax: `pid_alive|pid|`\n\nReturns: Boolean",
+		"proc_kill":           "**proc_kill** - Terminate detached child\n\nSyntax: `proc_kill|pid|`\n\nReturns: Boolean",
+		"open_folder":         "**open_folder** - Reveal in file manager\n\nSyntax: `open_folder|path|`\n\nReturns: Boolean",
 	}
 
 	if doc, ok := builtinFunctions[funcName]; ok {
@@ -710,68 +638,72 @@ func getBuiltinFunctionHover(funcName string) string {
 	return ""
 }
 
-func getMethodHover(method string) string {
+func getMethodHoverForCategory(method, category string) string {
 	// Array methods
 	arrayMethods := map[string]string{
-		"push":    "**push** - Add element(s) to array\n\nSyntax: `arr.push|value|` or `arr.push|val1, val2, ...|`\n\nReturns: Modified array",
-		"pop":     "**pop** - Remove and return last element\n\nSyntax: `arr.pop||`\n\nReturns: Removed element",
-		"length":  "**length** - Get array length\n\nSyntax: `arr.length||`\n\nReturns: Integer",
-		"sum":     "**sum** - Sum all numeric elements\n\nSyntax: `arr.sum||`\n\nReturns: Integer",
-		"has":     "**has** - Check if array contains value\n\nSyntax: `arr.has|value|`\n\nReturns: Boolean (0 or 1)",
-		"sort":    "**sort** - Sort array in ascending order\n\nSyntax: `arr.sort||`\n\nReturns: Modified array",
-		"reverse": "**reverse** - Reverse array order\n\nSyntax: `arr.reverse||`\n\nReturns: Modified array",
-		"shuffle": "**shuffle** - Randomly shuffle array\n\nSyntax: `arr.shuffle||`\n\nReturns: Modified array",
-		"pick":    "**pick** - Get random element\n\nSyntax: `arr.pick||`\n\nReturns: Random element",
-		"fill":    "**fill** - Fill array with value\n\nSyntax: `arr.fill|value, count|`\n\nExample: `[].fill|-1, 4|` creates `[-1, -1, -1, -1]`\n\nReturns: Filled array",
-		"map":     "**map** - Transform each element\n\nSyntax: `arr.map|lambda|`\n\nExample: `[1,2,3].map|x => x * 2|`\n\nReturns: New array",
-		"filter":  "**filter** - Keep elements matching condition\n\nSyntax: `arr.filter|lambda|`\n\nExample: `[1,2,3,4].filter|x => x > 2|`\n\nReturns: New array",
+		"push":    "**push** - Add element(s) to array\n\nSyntax: `arr.push(value)`\n\nReturns: Modified array",
+		"pop":     "**pop** - Remove and return last element\n\nSyntax: `arr.pop()`\n\nReturns: Removed element",
+		"length":  "**length** - Get array length\n\nSyntax: `arr.length`\n\nReturns: Integer",
+		"total":   "**total** - Sum all numeric elements\n\nSyntax: `arr.total()`\n\nReturns: Number",
+		"has":     "**has** - Check if array contains value\n\nSyntax: `arr.has(value)`\n\nReturns: Boolean",
+		"sort":    "**sort** - Sort array in ascending order\n\nSyntax: `arr.sort()`\n\nReturns: Modified array",
+		"reverse": "**reverse** - Reverse array order\n\nSyntax: `arr.reverse()`\n\nReturns: Modified array",
+		"shuffle": "**shuffle** - Randomly shuffle array\n\nSyntax: `arr.shuffle()`\n\nReturns: Modified array",
+		"pick":    "**pick** - Get random element\n\nSyntax: `arr.pick()`\n\nReturns: Random element",
+		"fill":    "**fill** - Fill array with value\n\nSyntax: `arr.fill(value, count)`\n\nReturns: Filled array",
+		"map":     "**map** - Transform each element\n\nSyntax: `arr.map(x => x * 2)`\n\nReturns: New array",
+		"filter":  "**filter** - Keep elements matching condition\n\nSyntax: `arr.filter(x => x > 2)`\n\nReturns: New array",
 	}
 
 	// Dictionary methods
 	dictMethods := map[string]string{
-		"size":        "**size** - Get number of key-value pairs\n\nSyntax: `dict.size||`\n\nReturns: Integer",
-		"has":         "**has** - Check if key exists\n\nSyntax: `dict.has|key|`\n\nReturns: Boolean",
-		"has_all":     "**has_all** - Check if all keys exist\n\nSyntax: `dict.has_all|key1, key2, ...|`\n\nReturns: Boolean",
-		"keys":        "**keys** - Get array of all keys\n\nSyntax: `dict.keys||`\n\nReturns: Array of strings",
-		"values":      "**values** - Get array of all values\n\nSyntax: `dict.values||`\n\nReturns: Array",
-		"clear":       "**clear** - Remove all entries\n\nSyntax: `dict.clear||`\n\nReturns: Void",
-		"remove":      "**remove** - Delete key-value pair\n\nSyntax: `dict.remove|key|`\n\nReturns: Void",
-		"merge":       "**merge** - Combine with another dict\n\nSyntax: `dict1.merge|dict2|`\n\nReturns: Merged dictionary",
-		"sort":        "**sort** - Sort dict by keys\n\nSyntax: `dict.sort||`\n\nReturns: Sorted dictionary",
-		"stable_sort": "**stable_sort** - Stable sort by keys\n\nSyntax: `dict.stable_sort||`\n\nReturns: Sorted dictionary",
+		"size":        "**size** - Get number of key-value pairs\n\nSyntax: `dict.size()`\n\nReturns: Integer",
+		"has":         "**has** - Check if key exists\n\nSyntax: `dict.has(key)`\n\nReturns: Boolean",
+		"has_all":     "**has_all** - Check if all keys exist\n\nSyntax: `dict.has_all(keys)`\n\nReturns: Boolean",
+		"keys":        "**keys** - Get array of all keys\n\nSyntax: `dict.keys()`\n\nReturns: Array of strings",
+		"values":      "**values** - Get array of all values\n\nSyntax: `dict.values()`\n\nReturns: Array",
+		"clear":       "**clear** - Remove all entries\n\nSyntax: `dict.clear()`\n\nReturns: Void",
+		"remove":      "**remove** - Delete key-value pair\n\nSyntax: `dict.remove(key)`\n\nReturns: Void",
+		"merge":       "**merge** - Combine with another dict\n\nSyntax: `dict1.merge(dict2)`\n\nReturns: Merged dictionary",
+		"sort":        "**sort** - Sort dict by keys\n\nSyntax: `dict.sort()`\n\nReturns: Sorted dictionary",
+		"stable_sort": "**stable_sort** - Stable sort by keys\n\nSyntax: `dict.stable_sort()`\n\nReturns: Sorted dictionary",
 	}
 
 	// String methods
 	stringMethods := map[string]string{
-		"length":      "**length** - Get string length\n\nSyntax: `str.length||`\n\nReturns: Integer",
-		"upper":       "**upper** - Convert to uppercase\n\nSyntax: `str.upper||`\n\nReturns: String",
-		"lower":       "**lower** - Convert to lowercase\n\nSyntax: `str.lower||`\n\nReturns: String",
-		"replace":     "**replace** - Replace substring\n\nSyntax: `str.replace|old, new|`\n\nReturns: Modified string",
-		"contains":    "**contains** - Check if contains substring\n\nSyntax: `str.contains|substr|`\n\nReturns: Boolean",
-		"match":       "**match** - Check if matches pattern\n\nSyntax: `str.match|pattern|`\n\nReturns: Boolean",
-		"split":       "**split** - Split into array\n\nSyntax: `str.split|delimiter|`\n\nReturns: Array of strings",
-		"count":       "**count** - Count substring occurrences\n\nSyntax: `str.count|substr|`\n\nReturns: Integer",
-		"camel_case":  "**camel_case** - Convert to camelCase\n\nSyntax: `str.camel_case||`\n\nReturns: String",
-		"snake_case":  "**snake_case** - Convert to snake_case\n\nSyntax: `str.snake_case||`\n\nReturns: String",
-		"pascal_case": "**pascal_case** - Convert to PascalCase\n\nSyntax: `str.pascal_case||`\n\nReturns: String",
-		"kebab_case":  "**kebab_case** - Convert to kebab-case\n\nSyntax: `str.kebab_case||`\n\nReturns: String",
-		"lpad":        "**lpad** - Pad left to width\n\nSyntax: `str.lpad|width, padchar|`\n\nReturns: Padded string",
-		"rpad":        "**rpad** - Pad right to width\n\nSyntax: `str.rpad|width, padchar|`\n\nReturns: Padded string",
-		"pad":         "**pad** - Pad both sides to width\n\nSyntax: `str.pad|width, padchar|`\n\nReturns: Padded string",
-		"strip":       "**strip** - Remove leading/trailing whitespace\n\nSyntax: `str.strip||`\n\nReturns: Trimmed string",
-		"get_file":    "**get_file** - Extract filename from path\n\nSyntax: `path.get_file||`\n\nReturns: Filename string",
+		"length":      "**length** - Get string length\n\nSyntax: `str.length`\n\nReturns: Integer",
+		"upper":       "**upper** - Convert to uppercase\n\nSyntax: `str.upper()`\n\nReturns: String",
+		"lower":       "**lower** - Convert to lowercase\n\nSyntax: `str.lower()`\n\nReturns: String",
+		"replace":     "**replace** - Replace substring\n\nSyntax: `str.replace(old, new)`\n\nReturns: Modified string",
+		"contains":    "**contains** - Check if contains substring\n\nSyntax: `str.contains(substr)`\n\nReturns: Boolean",
+		"contains_ci": "**contains_ci** - Case-insensitive contains\n\nSyntax: `str.contains_ci(substr)`\n\nReturns: Boolean",
+		"match":       "**match** - Check if matches pattern\n\nSyntax: `str.match(pattern)`\n\nReturns: Boolean",
+		"split":       "**split** - Split into array\n\nSyntax: `str.split(delimiter)`\n\nReturns: Array of strings",
+		"count":       "**count** - Count substring occurrences\n\nSyntax: `str.count(substr)`\n\nReturns: Integer",
+		"camel_case":  "**camel_case** - Convert to camelCase\n\nSyntax: `str.camel_case()`\n\nReturns: String",
+		"snake_case":  "**snake_case** - Convert to snake_case\n\nSyntax: `str.snake_case()`\n\nReturns: String",
+		"pascal_case": "**pascal_case** - Convert to PascalCase\n\nSyntax: `str.pascal_case()`\n\nReturns: String",
+		"kebab_case":  "**kebab_case** - Convert to kebab-case\n\nSyntax: `str.kebab_case()`\n\nReturns: String",
+		"lpad":        "**lpad** - Pad left to width\n\nSyntax: `str.lpad(width, pad)`\n\nReturns: Padded string",
+		"rpad":        "**rpad** - Pad right to width\n\nSyntax: `str.rpad(width, pad)`\n\nReturns: Padded string",
+		"pad":         "**pad** - Pad both sides to width\n\nSyntax: `str.pad(width, pad)`\n\nReturns: Padded string",
+		"strip":       "**strip** - Remove leading/trailing whitespace\n\nSyntax: `str.strip()`\n\nReturns: Trimmed string",
+		"get_file":    "**get_file** - Extract filename from path\n\nSyntax: `path.get_file()`\n\nReturns: Filename string",
 	}
 
-	// Check all method types
-	if doc, ok := arrayMethods[method]; ok {
-		return fmt.Sprintf("```ahoy\n%s\n```\n\n%s\n\n**Array Method**", method, doc)
+	switch category {
+	case "array":
+		if text, ok := arrayMethods[method]; ok {
+			return fmt.Sprintf("```ahoy\n%s\n```\n\n%s\n\n**Array Method**", method, text)
+		}
+	case "dict":
+		if text, ok := dictMethods[method]; ok {
+			return fmt.Sprintf("```ahoy\n%s\n```\n\n%s\n\n**Dictionary Method**", method, text)
+		}
+	case "string":
+		if text, ok := stringMethods[method]; ok {
+			return fmt.Sprintf("```ahoy\n%s\n```\n\n%s\n\n**String Method**", method, text)
+		}
 	}
-	if doc, ok := dictMethods[method]; ok {
-		return fmt.Sprintf("```ahoy\n%s\n```\n\n%s\n\n**Dictionary Method**", method, doc)
-	}
-	if doc, ok := stringMethods[method]; ok {
-		return fmt.Sprintf("```ahoy\n%s\n```\n\n%s\n\n**String Method**", method, doc)
-	}
-
 	return ""
 }

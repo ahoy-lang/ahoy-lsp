@@ -196,6 +196,14 @@ func runValidate(filename string) {
 		os.Exit(1)
 	}
 
+	// Show pkg warnings (dupe/move/try) even when no fatals: Zed shows these
+	// via collectDiagnostics, the CLI shows them here.
+	for _, e := range doc.Errors {
+		if e.IsWarning() {
+			fmt.Printf("  Line %d: warning: %s\n", e.Line, e.Message)
+		}
+	}
+
 	if doc.AST == nil {
 		fmt.Printf("✓ No errors found in %s\n", filename)
 		return
@@ -276,15 +284,25 @@ func runValidate(filename string) {
 	duplicateFuncDiags := checkDuplicateFunctionDefinitions(doc)
 	allDiagnostics = append(allDiagnostics, duplicateFuncDiags...)
 
-	// Filter for errors only
+	// Show warnings (hints for .dupe()/move) and errors. Only errors fail.
 	errorCount := 0
+	warnCount := 0
 	for _, diag := range allDiagnostics {
 		if diag.Severity == protocol.DiagnosticSeverityError {
-			if errorCount == 0 {
+			if errorCount == 0 && warnCount == 0 {
 				fmt.Printf("Found validation error(s) in %s:\n", filename)
 			}
 			fmt.Printf("  Line %d: %s\n", diag.Range.Start.Line+1, diag.Message)
 			errorCount++
+		}
+	}
+	for _, diag := range allDiagnostics {
+		if diag.Severity == protocol.DiagnosticSeverityWarning {
+			if errorCount == 0 && warnCount == 0 {
+				fmt.Printf("Found warning(s) in %s:\n", filename)
+			}
+			fmt.Printf("  Line %d: warning: %s\n", diag.Range.Start.Line+1, diag.Message)
+			warnCount++
 		}
 	}
 
@@ -292,6 +310,10 @@ func runValidate(filename string) {
 		os.Exit(1)
 	}
 
+	if warnCount > 0 {
+		fmt.Printf("✓ No errors found in %s (%d warning(s))\n", filename, warnCount)
+		return
+	}
 	fmt.Printf("✓ No errors found in %s\n", filename)
 }
 

@@ -61,12 +61,43 @@ type Server struct {
 	// lines) just to rebuild the names already known from the previous edit.
 	contextMu    sync.Mutex
 	contextCache map[string]*contextFileData
+
+	// Editing responsiveness: full revalidation (reparse + package context
+	// + whole-program lint + every diagnostic walk) costs hundreds of ms on
+	// Bell-sized files, so running it synchronously per keystroke serialises
+	// the editor behind each edit and floods Zed with thousands of
+	// diagnostics. didChange only records the latest content and replies
+	// immediately; the expensive work runs in the background once typing
+	// pauses, and stale generations are dropped before publishing.
+	debounceMu     sync.Mutex
+	debounceTimers map[uri.URI]*time.Timer
+	pendingEdits   map[uri.URI]*pendingEdit
+	editGen        map[uri.URI]uint64
+}
+
+// didChangeDebounceDelay is the quiet period after the last edit before the
+// language server revalidates.
+const didChangeDebounceDelay = 600 * time.Millisecond
+
+// Large files (Bell's editor is ~750KB) get a longer quiet period.
+const (
+	largeFileDebounceDelay = 1200 * time.Millisecond
+	largeFileDebounceBytes = 200 * 1024
+)
+
+type pendingEdit struct {
+	content string
+	version int32
+	gen     uint64
 }
 
 func NewServer(conn jsonrpc2.Conn) *Server {
 	return &Server{
-		conn:      conn,
-		documents: make(map[uri.URI]*Document),
+		conn:           conn,
+		documents:      make(map[uri.URI]*Document),
+		debounceTimers: make(map[uri.URI]*time.Timer),
+		pendingEdits:   make(map[uri.URI]*pendingEdit),
+		editGen:        make(map[uri.URI]uint64),
 	}
 }
 
@@ -143,7 +174,7 @@ func (s *Server) handleInitialize(ctx context.Context, reply jsonrpc2.Replier, r
 				Change:    protocol.TextDocumentSyncKindFull,
 			},
 			CompletionProvider: &protocol.CompletionOptions{
-				TriggerCharacters: []string{".", ":", " "},
+				TriggerCharacters: []string{".", ":"},
 			},
 			DefinitionProvider:     true,
 			TypeDefinitionProvider: true,
@@ -345,181 +376,21 @@ func (s *Server) handleDidOpen(ctx context.Context, reply jsonrpc2.Replier, req 
 	return reply(ctx, nil, nil)
 }
 
-func (s *Server) handleDidChange(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) error {
-	var params protocol.DidChangeTextDocumentParams
-	if err := json.Unmarshal(req.Params(), &params); err != nil {
-		debugLog.Printf("Failed to unmarshal params in server.go: %v", err)
-		return reply(ctx, nil, nil)
-	}
-
-	debugLog.Printf("DidChange: %s", params.TextDocument.URI)
-
-	// Grab the document pointer and content under lock, then release the
-	// lock for the expensive reparse. Holding s.mu across tokenize/parse/
-	// symbol-table/package-load (seconds on bell/editor/main.ahoy with its
-	// engine imports) serialises every other LSP request behind the edit:
-	// Zed queues hover/completion/definition plus the next keystroke's
-	// didChange, keeps a buffer snapshot per queued request ("no snapshots
-	// found", "oneshot canceled" in Zed's log), and its heap grows
-	// gigabytes in minutes. Parse without the lock and swap the finished
-	// document back under lock; stale (superseded) versions are dropped.
-	if len(params.ContentChanges) == 0 {
-		return reply(ctx, nil, nil)
-	}
-	newContent := params.ContentChanges[0].Text
-	newVersion := params.TextDocument.Version
-	docURI := params.TextDocument.URI
-
-	// Safety check: prevent extremely large files from causing issues
-	if len(newContent) > 5000000 {
-		debugLog.Printf("File too large after change, skipping reparse: %d bytes", len(newContent))
-		return reply(ctx, nil, nil)
-	}
-
-	s.mu.RLock()
-	oldDoc := s.documents[docURI]
-	s.mu.RUnlock()
-	if oldDoc == nil {
-		return reply(ctx, nil, fmt.Errorf("document not found"))
-	}
-
-	// Build the new document off-lock so concurrent readers see the last
-	// good version until the swap.
-	newDoc := &Document{
-		URI:     docURI,
-		Content: newContent,
-		Lines:   strings.Split(newContent, "\n"),
-		Version: newVersion,
-	}
-
-	debugLog.Printf("Content size: %d bytes", len(newContent))
-
-	// Reparse - handle panics gracefully with timeout
-	parseSuccess := false
-	parseDone := make(chan bool, 1)
-
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				// Parser panicked - create error diagnostic
-				debugLog.Printf("Parser panic on change: %v", r)
-				newDoc.Errors = []ahoy.ParseError{
-					{
-						Line:    1,
-						Column:  1,
-						Message: fmt.Sprintf("Parser error: %v", r),
-					},
-				}
-				newDoc.AST = nil
-				newDoc.Tokens = nil
-			}
-			parseDone <- true
-		}()
-
-		// Tokenize and parse
-		newDoc.Tokens = ahoy.Tokenize(newDoc.Content)
-		debugLog.Printf("Tokenized on change: %d tokens", len(newDoc.Tokens))
-		// Convert URI to file path for relative import resolution
-		filePath := string(newDoc.URI)
-		if strings.HasPrefix(filePath, "file://") {
-			filePath = strings.TrimPrefix(filePath, "file://")
-		}
-		newDoc.AST, newDoc.Errors = ahoy.ParseSyntaxWithPath(newDoc.Tokens, filePath)
-		debugLog.Printf("Parsed (syntax) on change: %d errors", len(newDoc.Errors))
-		parseSuccess = true
-	}()
-
-	// Wait for parsing with timeout
-	select {
-	case <-parseDone:
-		if !parseSuccess {
-			debugLog.Printf("Parsing failed on change")
-		} else {
-			debugLog.Printf("Parsing completed on change")
-		}
-	case <-time.After(5 * time.Second):
-		debugLog.Printf("Parser timeout on change after 5 seconds!")
-		newDoc.Errors = []ahoy.ParseError{
-			{
-				Line:    1,
-				Column:  1,
-				Message: "Parser timeout - file may be too complex",
-			},
-		}
-		newDoc.AST = nil
-		newDoc.Tokens = nil
-	}
-
-	// Rebuild symbol table - only if AST exists
-	if newDoc.AST != nil {
-		// Infer parameter types first
-		newDoc.InferredParams = inferParameterTypes(newDoc.AST, newDoc)
-		newDoc.SymbolTable = BuildSymbolTableWithFile(newDoc.AST, string(newDoc.URI), newDoc.InferredParams)
-		newDoc.SymbolTable.Doc = newDoc // Set document reference
-		// Extract C header imports
-		newDoc.CHeaders, newDoc.CHeaderGlobal = extractCHeaderInfoWithURI(newDoc.AST, newDoc.URI)
-
-		// Carry over the program name; sibling/import context is rebuilt
-		// from scratch by loadPackageFiles below.
-		newDoc.ProgramName = extractProgramName(newDoc.AST)
-
-		// Reload the program context. Sibling files only join when
-		// there is a program declaration, but imports apply to
-		// headerless library files too.
-		s.loadPackageFiles(newDoc)
-		s.revalidateWithProgramNames(newDoc)
-	} else {
-		newDoc.SymbolTable = NewSymbolTable()
-		newDoc.CHeaders = make(map[string]*ahoy.CHeaderInfo)
-		newDoc.CHeaderGlobal = &ahoy.CHeaderInfo{
-			Functions: make(map[string]*ahoy.CFunction),
-			Enums:     make(map[string]*ahoy.CEnum),
-			Defines:   make(map[string]*ahoy.CDefine),
-			Structs:   make(map[string]*ahoy.CStruct),
-			Typedefs:  make(map[string]*ahoy.CTypedef),
-		}
-	}
-
-	// Swap under lock. If a newer edit already landed, drop this stale
-	// result instead of overwriting it.
-	s.mu.Lock()
-	current := s.documents[docURI]
-	if current == nil {
-		// Document closed while we parsed; publish nothing.
-		s.mu.Unlock()
-		return reply(ctx, nil, nil)
-	}
-	if newVersion < current.Version {
-		debugLog.Printf("Dropping stale didChange v%d (current v%d)", newVersion, current.Version)
-		s.mu.Unlock()
-		return reply(ctx, nil, nil)
-	}
-	// Explicitly clear old data to help GC and prevent memory leaks
-	if current.SymbolTable != nil {
-		current.SymbolTable.Clear()
-	}
-	current.Tokens = nil
-	current.AST = nil
-	current.Errors = nil
-	current.Content = ""
-	current.Lines = nil
-	current.PackageFiles = nil
-	current.PackageSymbols = nil
-	s.documents[docURI] = newDoc
-	s.mu.Unlock()
-
-	// Send diagnostics
-	s.publishDiagnostics(ctx, newDoc)
-
-	return reply(ctx, nil, nil)
-}
-
 func (s *Server) handleDidClose(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) error {
 	var params protocol.DidCloseTextDocumentParams
 	if err := json.Unmarshal(req.Params(), &params); err != nil {
 		debugLog.Printf("Failed to unmarshal params in server.go: %v", err)
 		return reply(ctx, nil, nil)
 	}
+
+	// Cancel any pending debounced revalidation for the closed document.
+	s.debounceMu.Lock()
+	if timer, ok := s.debounceTimers[params.TextDocument.URI]; ok {
+		timer.Stop()
+		delete(s.debounceTimers, params.TextDocument.URI)
+	}
+	delete(s.pendingEdits, params.TextDocument.URI)
+	s.debounceMu.Unlock()
 
 	s.mu.Lock()
 	// Clear document data before removing to help GC
@@ -704,7 +575,9 @@ func (s *Server) revalidateWithProgramNames(doc *Document) {
 		}
 	}
 
-	doc.AST, doc.Errors = ahoy.ParseLintWithPathInProgram(doc.Tokens, filePath, names, ahoy.CollectMethods(methodASTs...))
+	programStructs := ahoy.CollectStructs(methodASTs...)
+	programEnums := ahoy.CollectEnums(methodASTs...)
+	doc.AST, doc.Errors = ahoy.ParseLintWithPathInProgramTypes(doc.Tokens, filePath, names, ahoy.CollectMethods(methodASTs...), programStructs, programEnums)
 }
 
 // mergeSymbolTable merges symbols from src into dst. Child scopes are cloned as

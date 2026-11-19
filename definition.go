@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
@@ -12,6 +13,7 @@ import (
 
 	"go.lsp.dev/jsonrpc2"
 	"go.lsp.dev/protocol"
+	"go.lsp.dev/uri"
 )
 
 // StdlibMethod represents a method definition from the stdlib
@@ -203,9 +205,13 @@ func getStdlibMethodLocation(methodName string, objectType string) *protocol.Loc
 		category = "dict"
 	case objectType == "string" || objectType == "char*":
 		category = "string"
+	case objectType == "builtin":
+		category = "builtin"
 	}
 
-	// Try category-specific lookup first
+	// Try category-specific lookup first. When the receiver type is known,
+	// do not fall back to other categories: a string `.length` must not land
+	// on the array method of the same name.
 	if category != "" {
 		key := category + "." + methodName
 		if method, ok := stdlibMethods[key]; ok {
@@ -228,6 +234,15 @@ func getStdlibMethodLocation(methodName string, objectType string) *protocol.Loc
 				},
 			}
 		}
+		return nil
+	}
+
+	// Unknown receiver: keep the legacy all-category fallback so bare
+	// `sin`/`load` names and namespace calls still resolve. A known but
+	// non-container receiver (a struct, enum, ...) must not fall through to
+	// an unrelated array/string method with the same name.
+	if objectType != "" {
+		return nil
 	}
 
 	// Try all categories
@@ -297,6 +312,13 @@ func (s *Server) handleDefinition(ctx context.Context, reply jsonrpc2.Replier, r
 	word := getWordAtPosition(doc, int(params.Position.Line), int(params.Position.Character))
 	if word == "" {
 		return reply(ctx, nil, nil)
+	}
+
+	// A `when FLAG then` name is checked at the end: a real symbol (constant,
+	// enum member, ...) must win over the build-flag fallback.
+	lineText := ""
+	if int(params.Position.Line) < len(doc.Lines) {
+		lineText = doc.Lines[params.Position.Line]
 	}
 
 	// First check if it's a C function/enum/define
@@ -504,105 +526,60 @@ func (s *Server) handleDefinition(ctx context.Context, reply jsonrpc2.Replier, r
 		}
 	}
 
-	// Check for struct field access or method calls
-	// Look for context by checking if cursor is after a dot
+	// Check for struct field access or method calls.
+	// Look for context by checking if the cursor is after a dot.
 	line := ""
 	if int(params.Position.Line) < len(doc.Lines) {
 		line = doc.Lines[int(params.Position.Line)]
 	}
 
-	// Find if we're in a member access context
 	charPos := int(params.Position.Character)
 	if charPos > 0 && charPos <= len(line) {
-		// Look backward for a dot
 		beforeCursor := line[:charPos]
 		if dotIdx := strings.LastIndex(beforeCursor, "."); dotIdx >= 0 {
-			// Get the expression before the dot
 			exprPart := strings.TrimSpace(beforeCursor[:dotIdx])
+			resolver := newMemberResolver(doc)
+			objectType := resolver.resolve(exprPart, int(params.Position.Line), charPos)
 
-			// Try to infer the type of the expression
-			// This handles complex expressions like card_grid[0][0].suit
-			var objectType string
-
-			// Parse the AST to find the type of the expression at the cursor
-			if doc.AST != nil {
-				objectType = inferTypeFromExpression(doc, exprPart, int(params.Position.Line))
-			}
-
-			// Fallback: extract simple identifier for backwards compatibility
+			// Older fallback for expressions the chain resolver does not
+			// understand: use the identifier immediately before the dot.
 			if objectType == "" {
-				objectName := ""
-				for i := len(exprPart) - 1; i >= 0; i-- {
-					ch := exprPart[i]
-					if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
-						continue
-					}
-					objectName = exprPart[i+1:]
-					break
-				}
-				if objectName == "" && len(exprPart) > 0 {
-					objectName = exprPart
-				}
-
-				if doc.SymbolTable != nil {
-					if sym := doc.SymbolTable.Lookup(objectName); sym != nil {
-						objectType = sym.Type
-					}
+				if recv, _ := receiverExprBefore(line, dotIdx); recv != "" {
+					objectType = resolver.resolve(recv, int(params.Position.Line), charPos)
 				}
 			}
 
-			// Check if it's a struct field access
+			// Struct fields and user-defined methods, possibly in another
+			// file of the same program.
 			if objectType != "" {
-				// Check user-defined structs in AST
-				if doc.AST != nil {
-					structDef := findStructDefinition(doc.AST, objectType)
-					if structDef != nil && structDef.Children != nil {
-						// Look through struct fields (NODE_TYPE nodes with identifier children)
-						for _, typeNode := range structDef.Children {
-							if typeNode.Type == ahoy.NODE_TYPE {
-								for _, fieldNode := range typeNode.Children {
-									if fieldNode.Type == ahoy.NODE_IDENTIFIER && fieldNode.Value == word {
-										location := protocol.Location{
-											URI: params.TextDocument.URI,
-											Range: protocol.Range{
-												Start: protocol.Position{Line: uint32(fieldNode.Line - 1), Character: 0},
-												End:   protocol.Position{Line: uint32(fieldNode.Line - 1), Character: 100},
-											},
-										}
-										debugLog.Printf("Go to definition: struct field %s.%s -> line %d", objectType, word, fieldNode.Line)
-										return reply(ctx, location, nil)
-									}
-								}
-							}
-						}
+				if defURI, defLine, ok := findAhoyMemberDefinition(doc, objectType, word); ok {
+					location := protocol.Location{
+						URI: protocol.URI(defURI),
+						Range: protocol.Range{
+							Start: protocol.Position{Line: uint32(defLine - 1), Character: 0},
+							End:   protocol.Position{Line: uint32(defLine - 1), Character: 100},
+						},
 					}
+					debugLog.Printf("Go to definition: member %s.%s -> %s:%d", objectType, word, defURI, defLine)
+					return reply(ctx, location, nil)
 				}
 
-				// Check C header structs
-				if doc.CHeaderGlobal != nil {
-					for structName, cStruct := range doc.CHeaderGlobal.Structs {
-						if structName == objectType {
-							for _, fieldInfo := range cStruct.Fields {
-								if fieldInfo.Name == word {
-									if cStruct.File != "" {
-										location := protocol.Location{
-											URI: protocol.URI("file://" + cStruct.File),
-											Range: protocol.Range{
-												Start: protocol.Position{Line: uint32(cStruct.Line - 1), Character: 0},
-												End:   protocol.Position{Line: uint32(cStruct.Line - 1), Character: 100},
-											},
-										}
-										debugLog.Printf("Go to definition: C struct field %s.%s -> %s:%d", structName, word, cStruct.File, cStruct.Line)
-										return reply(ctx, location, nil)
-									}
-								}
-							}
-						}
+				// C struct fields (global and namespaced headers).
+				if f, ok := resolver.fieldInfo(objectType, word); ok && f.URI != "" {
+					location := protocol.Location{
+						URI: protocol.URI(f.URI),
+						Range: protocol.Range{
+							Start: protocol.Position{Line: uint32(f.Line - 1), Character: 0},
+							End:   protocol.Position{Line: uint32(f.Line - 1), Character: 100},
+						},
 					}
+					debugLog.Printf("Go to definition: C struct field %s.%s -> %s:%d", objectType, word, f.URI, f.Line)
+					return reply(ctx, location, nil)
 				}
 			}
 
-			// Check if word is a stdlib method
+			// Stdlib methods: use the receiver type to pick the right
+			// category instead of matching the first same-named method.
 			if location := getStdlibMethodLocation(word, objectType); location != nil {
 				debugLog.Printf("Go to definition: stdlib method %s -> %s:%d", word, stdlibPath, location.Range.Start.Line+1)
 				return reply(ctx, *location, nil)
@@ -621,104 +598,93 @@ func (s *Server) handleDefinition(ctx context.Context, reply jsonrpc2.Replier, r
 		}
 	}
 
-	// Look up the symbol in the symbol table (for Ahoy symbols)
-	// Use PackageSymbols if available (for multi-file packages), otherwise use regular SymbolTable
-	var symbolTable *SymbolTable
-	var symbol *Symbol
-
-	if doc.PackageSymbols != nil {
-		symbolTable = doc.PackageSymbols
-		symbol = symbolTable.LookupAtPosition(word, int(params.Position.Line)+1, int(params.Position.Character))
-		debugLog.Printf("Go to definition: Looking for '%s' in PackageSymbols at line %d - found: %v", word, int(params.Position.Line)+1, symbol != nil)
-	} else if doc.SymbolTable != nil {
-		symbolTable = doc.SymbolTable
-		symbol = symbolTable.LookupAtPosition(word, int(params.Position.Line)+1, int(params.Position.Character))
-		debugLog.Printf("Go to definition: Looking for '%s' in SymbolTable at line %d - found: %v", word, int(params.Position.Line)+1, symbol != nil)
-	}
-
-	if symbol != nil {
-		// Find which file contains this symbol (check package files)
-		targetURI := params.TextDocument.URI
-		bestSymbol := symbol
-
-		// If we found the symbol in package symbols, check which file it's actually from
-		if doc.PackageSymbols != nil && doc.PackageFiles != nil {
-			// Collect all matching symbols from all files
-			allSymbols := []struct {
-				sym *Symbol
-				uri protocol.URI
-			}{}
-
-			// Add current file symbol
-			if doc.SymbolTable != nil {
-				if currentSym := doc.SymbolTable.LookupAtPosition(word, int(params.Position.Line)+1, int(params.Position.Character)); currentSym != nil {
-					allSymbols = append(allSymbols, struct {
-						sym *Symbol
-						uri protocol.URI
-					}{currentSym, params.TextDocument.URI})
-				}
-			}
-
-			// Add package file symbols
-			for pkgURI, pkgFile := range doc.PackageFiles {
-				if pkgFile.Symbols != nil {
-					if pkgSym := pkgFile.Symbols.Lookup(word); pkgSym != nil {
-						allSymbols = append(allSymbols, struct {
-							sym *Symbol
-							uri protocol.URI
-						}{pkgSym, pkgURI})
-					}
-				}
-			}
-
-			// Find the closest symbol before or at the cursor position
-			cursorLine := int(params.Position.Line) + 1
-			for _, candidate := range allSymbols {
-				// Prefer symbols from current file if cursor is in same file
-				if candidate.uri == params.TextDocument.URI {
-					// For loop variables and local vars, find the closest declaration before cursor
-					if candidate.sym.Kind == SymbolKindVariable || candidate.sym.Kind == SymbolKindParameter {
-						// Only consider if it's before the cursor or on same line
-						if candidate.sym.Line <= cursorLine {
-							// If we don't have a best symbol yet, or this one is closer
-							if bestSymbol == nil || candidate.sym.Line > bestSymbol.Line {
-								bestSymbol = candidate.sym
-								targetURI = candidate.uri
-							}
-						}
-					} else {
-						// For functions, structs, etc, just use this one
-						bestSymbol = candidate.sym
-						targetURI = candidate.uri
-					}
-				} else if targetURI == params.TextDocument.URI {
-					// Only use package file symbol if we haven't found one in current file
-					bestSymbol = candidate.sym
-					targetURI = candidate.uri
-				}
+	// Look up the symbol in the symbol table (for Ahoy symbols).
+	// findDefinitionTarget prefers a positional match in the current file;
+	// see its comment for why the merged package table alone is not enough.
+	targetURI, bestSymbol := findDefinitionTarget(doc, word, int(params.Position.Line)+1, int(params.Position.Character))
+	if bestSymbol == nil || bestSymbol.Line <= 0 {
+		// Build flags have no Ahoy declaration. Resolve them only after all
+		// real symbols missed, and only to a build script that passes -D.
+		// Documentation files used to win here, which sent `when RELEASE`
+		// to an unrelated .md file.
+		if looksLikeWhenFlag(lineText, word) {
+			if loc, ok := findBuildFlagDocLocation(word, doc); ok {
+				return reply(ctx, loc, nil)
 			}
 		}
+		return reply(ctx, nil, nil)
+	}
 
-		// Return the definition location
-		location := protocol.Location{
-			URI: targetURI,
-			Range: protocol.Range{
-				Start: protocol.Position{
-					Line:      uint32(bestSymbol.Line - 1),
-					Character: uint32(bestSymbol.Column),
-				},
-				End: protocol.Position{
-					Line:      uint32(bestSymbol.Line - 1),
-					Character: uint32(bestSymbol.Column + len(bestSymbol.Name)),
-				},
+	// Return the definition location
+	location := protocol.Location{
+		URI: targetURI,
+		Range: protocol.Range{
+			Start: protocol.Position{
+				Line:      uint32(bestSymbol.Line - 1),
+				Character: uint32(bestSymbol.Column),
 			},
-		}
-
-		debugLog.Printf("Go to definition: %s -> %s:%d", word, targetURI, bestSymbol.Line)
-		return reply(ctx, location, nil)
+			End: protocol.Position{
+				Line:      uint32(bestSymbol.Line - 1),
+				Character: uint32(bestSymbol.Column + len(bestSymbol.Name)),
+			},
+		},
 	}
 
-	return reply(ctx, nil, nil)
+	debugLog.Printf("Go to definition: %s -> %s:%d", word, targetURI, bestSymbol.Line)
+	return reply(ctx, location, nil)
+}
+
+// findDefinitionTarget resolves a name at a cursor position to the file
+// and symbol that defines it.
+//
+// Priority is deliberately narrow:
+//
+//  1. A positional match in the CURRENT file always wins. Merged package
+//     scopes overlap in line numbers across files, so a merged-table hit
+//     alone can point at another file's same-named local (e.g. jumping to
+//     a `cur` parameter in another function instead of the local `cur`
+//     under the cursor). The current file's own table has exact ranges.
+//  2. Otherwise, an exact-name match in a package file, but only for
+//     file-locality-independent kinds (functions, structs, enums,
+//     constants, ...). Locals and parameters belong to their own function:
+//     jumping to another file's same-named local is never right.
+//  3. Otherwise, no definition (a misspelled/undefined name is reported by
+//     diagnostics instead of jumping somewhere misleading).
+func findDefinitionTarget(doc *Document, word string, line, col int) (uri.URI, *Symbol) {
+	if doc == nil || word == "" {
+		return "", nil
+	}
+	currentURI := doc.URI
+
+	if doc.SymbolTable != nil {
+		if currentSym := doc.SymbolTable.LookupAtPosition(word, line, col); currentSym != nil {
+			return currentURI, currentSym
+		}
+	}
+
+	if doc.PackageFiles != nil {
+		var pkgURIs []string
+		for pkgURI := range doc.PackageFiles {
+			pkgURIs = append(pkgURIs, string(pkgURI))
+		}
+		sort.Strings(pkgURIs)
+		for _, pkgURI := range pkgURIs {
+			pkgFile := doc.PackageFiles[uri.URI(pkgURI)]
+			if pkgFile == nil || pkgFile.Symbols == nil {
+				continue
+			}
+			if pkgSym := pkgFile.Symbols.Lookup(word); pkgSym != nil {
+				switch pkgSym.Kind {
+				case SymbolKindVariable, SymbolKindParameter:
+					// Locals belong to their function; never jump
+					// across files to someone else's local.
+					continue
+				}
+				return uri.URI(pkgURI), pkgSym
+			}
+		}
+	}
+	return "", nil
 }
 
 // getWordAtPosition extracts the word at the given position
@@ -772,55 +738,23 @@ func isWordChar(ch rune) bool {
 }
 
 // inferTypeFromExpression tries to determine the type of a complex expression
-// Handles array access like card_grid[0][0] to determine the final element type
+// Handles array access like card_grid[0][0] and member chains like fr.phys.
 func inferTypeFromExpression(doc *Document, expr string, line int) string {
-	// Remove whitespace
 	expr = strings.TrimSpace(expr)
 	if expr == "" {
 		return ""
 	}
-
-	// Check if it's an array access pattern (ends with ]
-	if strings.HasSuffix(expr, "]") {
-		// Find the base variable name (before any [ characters)
-		bracketIdx := strings.Index(expr, "[")
-		if bracketIdx > 0 {
-			baseName := expr[:bracketIdx]
-
-			// Look up the base variable type
-			if doc.SymbolTable != nil {
-				if sym := doc.SymbolTable.Lookup(baseName); sym != nil {
-					baseType := sym.Type
-
-					// Count the number of array accesses
-					accessCount := strings.Count(expr, "[")
-
-					// For each array access, unwrap one level of array type
-					currentType := baseType
-					for i := 0; i < accessCount; i++ {
-						// Check if it's a typed array like array[Type]
-						if strings.HasPrefix(currentType, "array[") {
-							// Extract the element type
-							currentType = strings.TrimSuffix(strings.TrimPrefix(currentType, "array["), "]")
-						} else if currentType == "array" {
-							// Untyped array - we can't infer further
-							return ""
-						} else {
-							// Not an array type, return what we have
-							return currentType
-						}
-					}
-
-					return currentType
-				}
-			}
-		}
+	if typ := newMemberResolver(doc).resolve(expr, line, 0); typ != "" {
+		return typ
 	}
 
-	// Simple identifier - look it up directly
-	if !strings.ContainsAny(expr, "[]()") {
+	// Simple identifier - look it up directly in the current file first.
+	if !strings.ContainsAny(expr, "[]().") {
 		if doc.SymbolTable != nil {
-			if sym := doc.SymbolTable.Lookup(expr); sym != nil {
+			if sym := doc.SymbolTable.LookupAtPosition(expr, line+1, 0); sym != nil {
+				return sym.Type
+			}
+			if sym := doc.SymbolTable.GlobalScope.Lookup(expr); sym != nil {
 				return sym.Type
 			}
 		}
@@ -829,7 +763,200 @@ func inferTypeFromExpression(doc *Document, expr string, line int) string {
 	return ""
 }
 
+// findAhoyMemberDefinition locates an Ahoy struct field (including fn-valued
+// callback fields such as Renderer lights2d_composite) or a user-defined
+// method / associated function for a `recv.name` access. It searches the
+// document and every package file, so engine types and methods declared in
+// another file of the program resolve. Returns the defining file URI and
+// 1-based line.
+func findAhoyMemberDefinition(doc *Document, objectType, word string) (uri.URI, int, bool) {
+	if doc == nil || word == "" {
+		return "", 0, false
+	}
+	normWant := ahoy.NormalizeReceiverType(objectType)
+	// Pointers to structs (Node*) still name the struct for navigation.
+	normWant = strings.TrimSuffix(normWant, "*")
+	type root struct {
+		ast *ahoy.ASTNode
+		uri uri.URI
+	}
+	roots := []root{}
+	if doc.AST != nil {
+		roots = append(roots, root{doc.AST, doc.URI})
+	}
+	for pkgURI, pf := range doc.PackageFiles {
+		if pf != nil && pf.AST != nil {
+			roots = append(roots, root{pf.AST, pkgURI})
+		}
+	}
+	// 1. Struct fields. Regular fields are direct NODE_IDENTIFIER children
+	// of the declaration (verified against the parser); nested `type X:`
+	// blocks hold NODE_TYPE nodes.
+	for _, r := range roots {
+		var def *ahoy.ASTNode
+		var walkDef func(n *ahoy.ASTNode)
+		walkDef = func(n *ahoy.ASTNode) {
+			if n == nil || def != nil {
+				return
+			}
+			if n.Type == ahoy.NODE_STRUCT_DECLARATION && (n.Value == objectType || ahoy.NormalizeReceiverType(n.Value) == normWant) {
+				def = n
+				return
+			}
+			for _, c := range n.Children {
+				walkDef(c)
+			}
+		}
+		walkDef(r.ast)
+		if def == nil {
+			continue
+		}
+		for _, ch := range def.Children {
+			if ch == nil {
+				continue
+			}
+			if ch.Type == ahoy.NODE_IDENTIFIER && ch.Value == word && ch.Line > 0 {
+				return r.uri, ch.Line, true
+			}
+			if ch.Type == ahoy.NODE_TYPE {
+				for _, f := range ch.Children {
+					if f != nil && f.Type == ahoy.NODE_IDENTIFIER && f.Value == word && f.Line > 0 {
+						return r.uri, f.Line, true
+					}
+				}
+			}
+		}
+	}
+	// 2. User-defined methods and associated functions.
+	for _, r := range roots {
+		var hit *ahoy.ASTNode
+		var walkFn func(n *ahoy.ASTNode)
+		walkFn = func(n *ahoy.ASTNode) {
+			if n == nil || hit != nil {
+				return
+			}
+			if n.Type == ahoy.NODE_FUNCTION && n.Method != nil && n.Method.Name == word &&
+				ahoy.NormalizeReceiverType(n.Method.Receiver) == normWant && n.Line > 0 {
+				hit = n
+				return
+			}
+			for _, c := range n.Children {
+				walkFn(c)
+			}
+		}
+		walkFn(r.ast)
+		if hit != nil {
+			return r.uri, hit.Line, true
+		}
+	}
+	return "", 0, false
+}
+
 // findStructDefinition finds a struct declaration in the AST by name
+// findBuildFlagDocLocation resolves a `when FLAG` name to the build script
+// line that passes `-D FLAG`. Build flags have no Ahoy declaration, so this
+// is the only meaningful source location. Markdown files are deliberately
+// excluded: they document flags but are not definitions, and matching
+// `-D RELEASE` in a design note sent go-to-definition to an unrelated .md.
+func findBuildFlagDocLocation(flag string, doc *Document) (protocol.Location, bool) {
+	path := strings.TrimPrefix(string(doc.URI), "file://")
+	// Flags are usually passed from the project root, one level above the
+	// source folder (bell/run.sh builds bell/engine and bell/editor).
+	dir := filepath.Dir(filepath.Dir(path))
+	found := false
+	var result protocol.Location
+	filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
+		if found || err != nil {
+			if found {
+				return filepath.SkipAll
+			}
+			return nil
+		}
+		if info.IsDir() {
+			name := info.Name()
+			if name == "target" || name == "output" || name == "node_modules" || name == ".git" || name == "build" || name == "repos" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !isBuildScriptFile(p) {
+			return nil
+		}
+		b, readErr := os.ReadFile(p)
+		if readErr != nil {
+			return nil
+		}
+		for i, line := range strings.Split(string(b), "\n") {
+			if !linePassesDefineFlag(line, flag) {
+				continue
+			}
+			result = protocol.Location{
+				URI: protocol.URI("file://" + p),
+				Range: protocol.Range{
+					Start: protocol.Position{Line: uint32(i), Character: 0},
+					End:   protocol.Position{Line: uint32(i), Character: uint32(len(line))},
+				},
+			}
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return result, found
+}
+
+func isBuildScriptFile(p string) bool {
+	base := strings.ToLower(filepath.Base(p))
+	switch filepath.Ext(base) {
+	case ".sh", ".bash", ".zsh", ".toml", ".mk", ".yaml", ".yml":
+		return true
+	}
+	return base == "makefile" || base == "justfile" || base == "build" || base == "build.sh"
+}
+
+func linePassesDefineFlag(line, flag string) bool {
+	for _, prefix := range []string{"-D ", "-D"} {
+		idx := 0
+		for {
+			j := strings.Index(line[idx:], prefix+flag)
+			if j < 0 {
+				break
+			}
+			end := idx + j + len(prefix) + len(flag)
+			// Reject `-D RELEASEX`.
+			if end >= len(line) || !isIdentTextChar(line[end]) {
+				return true
+			}
+			idx = end
+		}
+	}
+	return false
+}
+
+// looksLikeWhenFlag reports whether word is a standalone identifier in a
+// `when ...` condition. It keeps the build-flag fallback from hijacking
+// ordinary identifiers on unrelated lines.
+func looksLikeWhenFlag(line, word string) bool {
+	t := strings.TrimSpace(line)
+	if !strings.HasPrefix(t, "when ") {
+		return false
+	}
+	for i := 0; i < len(t); {
+		if !isIdentTextChar(t[i]) {
+			i++
+			continue
+		}
+		start := i
+		for i < len(t) && isIdentTextChar(t[i]) {
+			i++
+		}
+		if t[start:i] == word {
+			return true
+		}
+	}
+	return false
+}
+
 func findStructDefinition(ast *ahoy.ASTNode, structName string) *ahoy.ASTNode {
 	if ast == nil {
 		return nil

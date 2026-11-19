@@ -9,8 +9,6 @@ import (
 	"go.lsp.dev/protocol"
 )
 
-
-
 func checkTypeTypos(doc *Document) []protocol.Diagnostic {
 	diagnostics := []protocol.Diagnostic{}
 
@@ -20,19 +18,19 @@ func checkTypeTypos(doc *Document) []protocol.Diagnostic {
 
 	// Collect valid type names
 	validTypes := make(map[string]bool)
-	
+
 	// Built-in types
 	builtinTypes := []string{
 		"int", "float", "bool", "char", "string", "void",
 		"array", "dict", "HashMap", "AhoyArray",
 		"buffer", "grow", "f32", "double", // flat POD buffers (S3 7.3)
-	"to_bytes", "from_bytes", "from_bytes_int", "from_bytes_ok", // verified-load serialization
-	"sin", "cos", "tan", "asin", "acos", "atan", "atan2", "fmod", "ln", "exp", "time_now", // math + clock
+		"to_bytes", "from_bytes", "from_bytes_int", "from_bytes_ok", // verified-load serialization
+		"sin", "cos", "tan", "asin", "acos", "atan", "atan2", "fmod", "ln", "exp", "time_now", // math + clock
 		"int64", "float64", "uint8", "uint16", "uint32", "uint64",
 		// fixed-width integer types (i8..i64, u8..u64)
 		"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64",
 		"infer", "generic", "any", // Special types for type inference
-		"object", // Anonymous object type
+		"object",      // Anonymous object type
 		"pool", "job", // Job system handles
 	}
 	for _, t := range builtinTypes {
@@ -50,7 +48,7 @@ func checkTypeTypos(doc *Document) []protocol.Diagnostic {
 			validTypes[structName] = true
 			// Also add capitalized version
 			validTypes[capitalizeFirst(structName)] = true
-			
+
 			// Check for nested type declarations within struct
 			for _, child := range node.Children {
 				// Nested types are NODE_TYPE (not NODE_STRUCT_DECLARATION)
@@ -71,9 +69,6 @@ func checkTypeTypos(doc *Document) []protocol.Diagnostic {
 			validTypes[node.Value] = true
 		} else if node.Type == ahoy.NODE_ENUM_DECLARATION {
 			// Add enum types
-			validTypes[node.Value] = true
-		} else if node.Type == ahoy.NODE_UNION_DECLARATION {
-			// Add union types
 			validTypes[node.Value] = true
 		}
 		for _, child := range node.Children {
@@ -108,7 +103,7 @@ func checkTypeTypos(doc *Document) []protocol.Diagnostic {
 			}
 		}
 	}
-	
+
 	// Also collect from namespaced C headers
 	if doc.CHeaders != nil {
 		for _, cHeader := range doc.CHeaders {
@@ -174,10 +169,10 @@ func checkTypeTypos(doc *Document) []protocol.Diagnostic {
 
 		if node.Type == ahoy.NODE_ASSIGNMENT && node.DataType != "" {
 			typeStr := node.DataType
-			
+
 			// Extract base type from array[T] or dict<K,V>
 			baseType := extractBaseType(typeStr)
-			
+
 			if baseType != "" && !ahoy.IsFunctionType(baseType) && !validTypes[baseType] {
 				closestMatch := findClosestType(baseType, validTypes)
 				var message string
@@ -269,7 +264,7 @@ func checkTypeTypos(doc *Document) []protocol.Diagnostic {
 // checkObjectProperties checks if properties in object literal exist in struct definition
 func checkObjectProperties(doc *Document, objNode *ahoy.ASTNode, typeName string) []protocol.Diagnostic {
 	diagnostics := []protocol.Diagnostic{}
-	
+
 	// Get struct definition
 	var structNode *ahoy.ASTNode
 	var findStruct func(*ahoy.ASTNode) *ahoy.ASTNode
@@ -286,7 +281,7 @@ func checkObjectProperties(doc *Document, objNode *ahoy.ASTNode, typeName string
 				// Nested types are NODE_TYPE
 				if child.Type == ahoy.NODE_TYPE {
 					// Check both "typename" and "parent:typename"
-					if child.Value == typeName || (node.Value + ":" + child.Value) == typeName {
+					if child.Value == typeName || (node.Value+":"+child.Value) == typeName {
 						return child
 					}
 				}
@@ -300,9 +295,9 @@ func checkObjectProperties(doc *Document, objNode *ahoy.ASTNode, typeName string
 		}
 		return nil
 	}
-	
+
 	structNode = findStruct(doc.AST)
-	
+
 	// Also check C header structs
 	if structNode == nil && doc.CHeaderGlobal != nil {
 		if cStruct, exists := doc.CHeaderGlobal.Structs[typeName]; exists {
@@ -311,7 +306,7 @@ func checkObjectProperties(doc *Document, objNode *ahoy.ASTNode, typeName string
 			for _, field := range cStruct.Fields {
 				validProps[field.Name] = true
 			}
-			
+
 			// Check each property in object literal
 			for _, prop := range objNode.Children {
 				if prop.Type == ahoy.NODE_OBJECT_PROPERTY {
@@ -340,14 +335,14 @@ func checkObjectProperties(doc *Document, objNode *ahoy.ASTNode, typeName string
 			return diagnostics
 		}
 	}
-	
+
 	if structNode == nil {
 		return diagnostics
 	}
-	
+
 	// Collect valid property names from struct
 	validProps := make(map[string]bool)
-	
+
 	// First, check if this is a nested type and find its parent
 	var parentNode *ahoy.ASTNode
 	if strings.Contains(typeName, ":") {
@@ -371,7 +366,7 @@ func checkObjectProperties(doc *Document, objNode *ahoy.ASTNode, typeName string
 		}
 		parentNode = findParent(doc.AST)
 	}
-	
+
 	// Also check if structNode itself is a nested type (NODE_TYPE)
 	// In that case, find the parent struct
 	if structNode.Type == ahoy.NODE_TYPE && parentNode == nil {
@@ -398,7 +393,7 @@ func checkObjectProperties(doc *Document, objNode *ahoy.ASTNode, typeName string
 		}
 		parentNode = findParentOfNested(doc.AST)
 	}
-	
+
 	// Add parent struct fields first (inherited fields)
 	if parentNode != nil {
 		for _, child := range parentNode.Children {
@@ -407,7 +402,7 @@ func checkObjectProperties(doc *Document, objNode *ahoy.ASTNode, typeName string
 			}
 		}
 	}
-	
+
 	// Add fields from the struct/nested type itself
 	for _, child := range structNode.Children {
 		// Fields are direct children as NODE_IDENTIFIER
@@ -423,7 +418,7 @@ func checkObjectProperties(doc *Document, objNode *ahoy.ASTNode, typeName string
 			}
 		}
 	}
-	
+
 	// Check each property in object literal
 	for _, prop := range objNode.Children {
 		if prop.Type == ahoy.NODE_OBJECT_PROPERTY {
@@ -449,7 +444,7 @@ func checkObjectProperties(doc *Document, objNode *ahoy.ASTNode, typeName string
 			}
 		}
 	}
-	
+
 	return diagnostics
 }
 
@@ -457,7 +452,7 @@ func checkObjectProperties(doc *Document, objNode *ahoy.ASTNode, typeName string
 func findClosestProperty(typo string, validProps map[string]bool) string {
 	closestMatch := ""
 	minDistance := 999
-	
+
 	for prop := range validProps {
 		distance := levenshteinDistance(typo, prop)
 		if distance < minDistance && distance <= 3 {
@@ -465,7 +460,7 @@ func findClosestProperty(typo string, validProps map[string]bool) string {
 			closestMatch = prop
 		}
 	}
-	
+
 	return closestMatch
 }
 

@@ -113,16 +113,16 @@ import "./engine"
 import "./lib.ahoy"
 
 @ main :: || void:
-	a: engine_fn|1|
-	b: nested_fn|2|
-	c: lib_fn||
-	print|a, b, c|
+	a: engine_fn(1)
+	b: nested_fn(2)
+	c: lib_fn()
+	print(a, b, c)
 $
 `
 	engineSrc := `program engine
 
 @ engine_fn |x:int| int:
-	return nested_fn|x|
+	return nested_fn(x)
 $
 `
 	nestedSrc := `program engine
@@ -201,14 +201,14 @@ func TestPackageContextFollowsNestedImports(t *testing.T) {
 import "./engine"
 
 @ main :: || void:
-	print|deep_fn|3||
+	print(deep_fn(3))
 $
 `,
 		filepath.Join(engineDir, "engine.ahoy"): `program engine
 import "./nested/sub.ahoy"
 
 @ engine_fn |x:int| int:
-	return deep_fn|x|
+	return deep_fn(x)
 $
 `,
 		filepath.Join(nestedDir, "sub.ahoy"): `? headerless helper
@@ -240,7 +240,7 @@ $
 func TestRevalidateRunsWithoutPackageFiles(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "single.ahoy")
-	src := "program p\n\n@ main :: || void:\n\tx: missing_fn||\n$\n"
+	src := "program p\n\n@ main :: || void:\n\tx: missing_fn()\n$\n"
 	if err := os.WriteFile(path, []byte(src), 0644); err != nil {
 		t.Fatal(err)
 	}

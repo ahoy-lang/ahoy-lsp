@@ -106,7 +106,7 @@ func checkStructMemberAccess(doc *Document) []protocol.Diagnostic {
 								currentFields := structSym.Fields
 								var field *StructField
 								exists := true
-								
+
 								for i, propName := range propParts {
 									field, exists = currentFields[propName]
 									if !exists {
@@ -129,7 +129,7 @@ func checkStructMemberAccess(doc *Document) []protocol.Diagnostic {
 										}
 									}
 								}
-								
+
 								if !exists {
 									lineText := ""
 									if node.Line > 0 && node.Line <= len(doc.Lines) {
@@ -188,7 +188,7 @@ func checkStructMemberAccess(doc *Document) []protocol.Diagnostic {
 										}
 										diagnostics = append(diagnostics, diagnostic)
 									}
-									
+
 									// Check type compatibility
 									if len(node.Children) > 0 {
 										actualType := inferExpressionType(node.Children[0], doc)
@@ -392,13 +392,12 @@ func checkObjectPropertyAssignment(doc *Document) []protocol.Diagnostic {
 
 // isScreamingSnakeCase checks if a string is in SCREAMING_SNAKE_CASE (all uppercase with underscores)
 
-
 // isScreamingSnakeCase checks if a string is in SCREAMING_SNAKE_CASE (all uppercase with underscores)
 func isScreamingSnakeCase(s string) bool {
 	if len(s) == 0 {
 		return false
 	}
-	
+
 	// Must have at least one uppercase letter
 	hasUpper := false
 	for _, ch := range s {
@@ -412,6 +411,6 @@ func isScreamingSnakeCase(s string) bool {
 			return false
 		}
 	}
-	
+
 	return hasUpper
 }

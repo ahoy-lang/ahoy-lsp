@@ -47,7 +47,6 @@ const (
 	SymbolKindStructField
 	SymbolKindConstant
 	SymbolKindAlias     // Type alias
-	SymbolKindUnion     // Union type
 	SymbolKindCFunction // C function from imported header
 	SymbolKindCEnum     // C enum from imported header
 	SymbolKindCDefine   // C #define from imported header
@@ -91,60 +90,24 @@ func (s *Scope) LookupLocal(name string) *Symbol {
 	return s.Symbols[name]
 }
 
-// ResolveType resolves type aliases and unions to their underlying types
-// Returns the resolved type and whether it's a union type
+// ResolveType resolves a type alias to its underlying type. The bool is kept
+// for the historical union-type return and is now always false.
 func (s *Scope) ResolveType(typeName string) (string, bool) {
 	sym := s.Lookup(typeName)
 	if sym == nil {
 		return typeName, false
 	}
-
 	if sym.Kind == SymbolKindAlias {
-		// Recursively resolve in case of nested aliases
 		return s.ResolveType(sym.Type)
 	}
-
-	if sym.Kind == SymbolKindUnion {
-		// For unions, return the type as-is but mark it as a union
-		return sym.Type, true
-	}
-
 	return typeName, false
 }
 
 // TypesCompatible checks if two types are compatible, resolving aliases
 func (s *Scope) TypesCompatible(expected, actual string) bool {
 	// Resolve both types
-	expectedResolved, expectedIsUnion := s.ResolveType(expected)
-	actualResolved, actualIsUnion := s.ResolveType(actual)
-
-	// If expected is a union, check if actual matches any of the union types
-	if expectedIsUnion {
-		// Union types are stored with | separator (e.g., "int|float")
-		unionTypes := strings.Split(expectedResolved, "|")
-		for _, ut := range unionTypes {
-			ut = strings.TrimSpace(ut)
-			resolvedUT, _ := s.ResolveType(ut)
-			if resolvedUT == actualResolved || resolvedUT == actual {
-				return true
-			}
-		}
-		return false
-	}
-
-	// If actual is a union, check if expected matches any of the union types
-	if actualIsUnion {
-		// Union types are stored with | separator (e.g., "int|float")
-		unionTypes := strings.Split(actualResolved, "|")
-		for _, ut := range unionTypes {
-			ut = strings.TrimSpace(ut)
-			resolvedUT, _ := s.ResolveType(ut)
-			if resolvedUT == expectedResolved || resolvedUT == expected {
-				return true
-			}
-		}
-		return false
-	}
+	expectedResolved, _ := s.ResolveType(expected)
+	actualResolved, _ := s.ResolveType(actual)
 
 	// Direct comparison of resolved types
 	if expectedResolved == actualResolved || expected == actual || expectedResolved == actual {
@@ -237,6 +200,24 @@ func (st *SymbolTable) AddSymbol(symbol *Symbol) {
 
 func (st *SymbolTable) Lookup(name string) *Symbol {
 	return st.CurrentScope.Lookup(name)
+}
+
+// lookupAny finds a name in the current scope chain, then the global scope.
+// It is for type inference while a function scope is current; unlike Lookup,
+// it still works after ExitScope has returned CurrentScope to the global.
+func (st *SymbolTable) lookupAny(name string) *Symbol {
+	if st == nil {
+		return nil
+	}
+	if st.CurrentScope != nil {
+		if sym := st.CurrentScope.Lookup(name); sym != nil {
+			return sym
+		}
+	}
+	if st.GlobalScope != nil {
+		return st.GlobalScope.Lookup(name)
+	}
+	return nil
 }
 
 // LookupAtPosition looks up a symbol by name at a specific position, considering scope
@@ -694,24 +675,6 @@ func (st *SymbolTable) walkNode(node *ahoy.ASTNode, depth int) {
 		}
 		st.AddSymbol(dsymbol)
 
-	case ahoy.NODE_UNION_DECLARATION:
-		unionName := node.Value
-		// Collect all types in the union
-		var unionTypes []string
-		for _, child := range node.Children {
-			if child.Type == ahoy.NODE_TYPE {
-				unionTypes = append(unionTypes, child.Value)
-			}
-		}
-		symbol := &Symbol{
-			Name:   unionName,
-			Kind:   SymbolKindUnion,
-			Type:   strings.Join(unionTypes, "|"), // Store as "int|float"
-			Line:   node.Line,
-			Column: 0,
-		}
-		st.AddSymbol(symbol)
-
 	case ahoy.NODE_ENUM_DECLARATION:
 		enumName := node.Value
 		symbol := &Symbol{
@@ -921,10 +884,18 @@ func (st *SymbolTable) walkNode(node *ahoy.ASTNode, depth int) {
 			if len(node.Children) > 0 {
 				loopVar := node.Children[0]
 				if loopVar.Type == ahoy.NODE_IDENTIFIER {
+					loopType := "any"
+					if len(node.Children) > 1 {
+						if collType := st.inferType(node.Children[1]); collType != "" {
+							if elem := elementType(collType); elem != "" {
+								loopType = elem
+							}
+						}
+					}
 					symbol := &Symbol{
 						Name:   loopVar.Value,
 						Kind:   SymbolKindVariable,
-						Type:   "any", // Could be inferred from array type
+						Type:   loopType,
 						Line:   loopVar.Line,
 						Column: loopVar.Column,
 					}
@@ -938,6 +909,14 @@ func (st *SymbolTable) walkNode(node *ahoy.ASTNode, depth int) {
 			if len(node.Children) >= 2 {
 				keyVar := node.Children[0]
 				valueVar := node.Children[1]
+				valType := "any"
+				if len(node.Children) > 2 {
+					if collType := st.inferType(node.Children[2]); collType != "" {
+						if elem := elementType(collType); elem != "" {
+							valType = elem
+						}
+					}
+				}
 				if keyVar.Type == ahoy.NODE_IDENTIFIER {
 					symbol := &Symbol{
 						Name:   keyVar.Value,
@@ -953,7 +932,7 @@ func (st *SymbolTable) walkNode(node *ahoy.ASTNode, depth int) {
 					symbol := &Symbol{
 						Name:   valueVar.Value,
 						Kind:   SymbolKindVariable,
-						Type:   "any",
+						Type:   valType,
 						Line:   valueVar.Line,
 						Column: valueVar.Column,
 					}
@@ -1088,12 +1067,31 @@ func (st *SymbolTable) inferType(node *ahoy.ASTNode) string {
 
 	case ahoy.NODE_ARRAY_ACCESS:
 		// Infer element type from the array variable's type (e.g.
-		// array[Node] -> Node). Falls back to "unknown" when the
-		// array type is untyped.
-		if len(node.Children) > 0 {
-			arrType := st.inferType(node.Children[0])
-			if strings.HasPrefix(arrType, "array[") && strings.HasSuffix(arrType, "]") {
-				return arrType[len("array[") : len(arrType)-1]
+		// array[Node] -> Node). A simple `xs[i]` stores the base name in
+		// Value (the only child is the index); chained `xs[i][j]` keeps the
+		// previous access in Children[0]. Older code always read Children[0],
+		// so `fr: fresh[i]` became "unknown" instead of Node.
+		arrType := ""
+		if node.Value != "" {
+			if sym := st.lookupAny(node.Value); sym != nil {
+				arrType = sym.Type
+			}
+		} else if len(node.Children) > 0 {
+			arrType = st.inferType(node.Children[0])
+		}
+		if strings.HasPrefix(arrType, "array[") && strings.HasSuffix(arrType, "]") {
+			return strings.TrimSpace(arrType[len("array[") : len(arrType)-1])
+		}
+		if strings.HasPrefix(arrType, "array<") && strings.HasSuffix(arrType, ">") {
+			return strings.TrimSpace(arrType[len("array<") : len(arrType)-1])
+		}
+		if strings.HasPrefix(arrType, "buffer[") && strings.HasSuffix(arrType, "]") {
+			return strings.TrimSpace(arrType[len("buffer[") : len(arrType)-1])
+		}
+		if strings.HasPrefix(arrType, "dict[") && strings.HasSuffix(arrType, "]") {
+			inner := arrType[len("dict[") : len(arrType)-1]
+			if i := strings.LastIndex(inner, ","); i >= 0 {
+				return strings.TrimSpace(inner[i+1:])
 			}
 		}
 		return "unknown"

@@ -25,6 +25,37 @@ func getSymbolTable(doc *Document) *SymbolTable {
 func collectDiagnostics(doc *Document) []protocol.Diagnostic {
 	diagnostics := []protocol.Diagnostic{}
 
+	// Include the compiler's own diagnostics (pkg checker: move/dupe/own/try/div/method).
+	// doc.Errors holds full ParseLint results after revalidateWithProgramNames,
+	// so Zed sees exactly what `ahoy -lint` reports (warnings as hints, errors as errors).
+	for _, e := range doc.Errors {
+		sev := protocol.DiagnosticSeverityError
+		if e.IsWarning() {
+			sev = protocol.DiagnosticSeverityWarning
+		}
+		startCol := e.Column - 1
+		if startCol < 0 {
+			startCol = 0
+		}
+		lineText := ""
+		if e.Line > 0 && e.Line <= len(doc.Lines) {
+			lineText = doc.Lines[e.Line-1]
+		}
+		endCol := uint32(len(lineText))
+		if endCol == 0 {
+			endCol = uint32(startCol + 10)
+		}
+		diagnostics = append(diagnostics, protocol.Diagnostic{
+			Range: protocol.Range{
+				Start: protocol.Position{Line: uint32(e.Line - 1), Character: uint32(startCol)},
+				End:   protocol.Position{Line: uint32(e.Line - 1), Character: endCol},
+			},
+			Severity: sev,
+			Source:   "ahoy",
+			Message:  e.Message,
+		})
+	}
+
 	// Check for program declaration position
 	if doc.AST != nil {
 		programDiag := checkProgramDeclarationPosition(doc)
@@ -153,41 +184,45 @@ func collectDiagnostics(doc *Document) []protocol.Diagnostic {
 		}
 	}
 
-	// Convert parse errors to LSP diagnostics
-	for _, err := range doc.Errors {
-		severity := protocol.DiagnosticSeverityError
-
-		// Ensure column doesn't go negative when converting to 0-based
-		startCol := err.Column - 1
-		if startCol < 0 {
-			startCol = 0
-		}
-		endCol := err.Column + 10
-		if endCol < startCol {
-			endCol = startCol + 1
-		}
-
-		diagnostic := protocol.Diagnostic{
-			Range: protocol.Range{
-				Start: protocol.Position{
-					Line:      uint32(err.Line - 1), // LSP is 0-based, parser is 1-based
-					Character: uint32(startCol),
-				},
-				End: protocol.Position{
-					Line:      uint32(err.Line - 1),
-					Character: uint32(endCol),
-				},
-			},
-			Severity: severity,
-			Source:   "ahoy",
-			Message:  err.Message,
-		}
-
-		diagnostics = append(diagnostics, diagnostic)
-	}
+	diagnostics = capPublishedDiagnostics(diagnostics)
 
 	return diagnostics
 }
+
+// capPublishedDiagnostics bounds the set sent to the editor. Legacy
+// Bell-sized files can produce thousands of hint warnings per keystroke;
+// Zed's errors/warnings panel chokes rendering that many rows at once, which
+// freezes or crashes the editor. Errors keep priority so real problems are
+// never hidden by the cap; the full list is still available via `ahoy -lint`.
+func capPublishedDiagnostics(diagnostics []protocol.Diagnostic) []protocol.Diagnostic {
+	if len(diagnostics) > maxPublishedDiagnostics {
+		kept := make([]protocol.Diagnostic, 0, maxPublishedDiagnostics)
+		for _, d := range diagnostics {
+			if d.Severity == protocol.DiagnosticSeverityError {
+				kept = append(kept, d)
+				if len(kept) == maxPublishedDiagnostics {
+					break
+				}
+			}
+		}
+		if len(kept) < maxPublishedDiagnostics {
+			for _, d := range diagnostics {
+				if d.Severity != protocol.DiagnosticSeverityError {
+					kept = append(kept, d)
+					if len(kept) == maxPublishedDiagnostics {
+						break
+					}
+				}
+			}
+		}
+		return kept
+	}
+	return diagnostics
+}
+
+// maxPublishedDiagnostics bounds the diagnostic set sent to the editor per
+// publish (see above).
+const maxPublishedDiagnostics = 150
 
 func (s *Server) publishDiagnostics(ctx context.Context, doc *Document) {
 	// Send diagnostics to the editor
@@ -526,16 +561,19 @@ func getValidStringMethods() []string {
 		"length", "upper", "lower", "replace", "contains", "contains_ci",
 		"camel_case", "snake_case", "pascal_case", "kebab_case",
 		"match", "split", "count", "lpad", "rpad", "pad", "strip", "get_file",
+		"dup", "dupe", "prefix", "byte_at", "byte_len", "byte_slice",
+		"insert_at", "delete_range", "utf8_len",
 	}
 }
 
 // getValidArrayMethods returns list of valid array methods
 func getValidArrayMethods() []string {
 	return []string{
-		"length", "push", "pop", "sort", "reverse", "contains",
-		"find", "filter", "map", "join", "slice", "sum", "has",
+		"length", "push", "pop", "sort", "sort_strings", "reverse", "contains",
+		"find", "filter", "map", "join", "slice", "total", "has",
 		"fill", "shuffle", "pick", "index_of", "reduce", "insert",
-		"append", "erase",
+		"append", "erase", "dup", "dupe", "clear", "size",
+		"any", "all", "count_if", "find_index",
 	}
 }
 
@@ -1169,7 +1207,12 @@ func levenshteinDistance(s1, s2 string) int {
 var builtinFunctions = []string{
 	"print",
 	"sprintf",
+	"format",
 	"ahoy",
+	"ahoy_wait",
+	"ahoy_task_count", "ahoy_tasks",
+	"log", "panic", "input", "sleep", "exit", "str", "typeof",
+	"rand", "rand_range",
 	"free",
 	"malloc",
 	"int",
@@ -1206,6 +1249,7 @@ var builtinFunctions = []string{
 	"fs_read_text",
 	"clock_string", "clock_ms", "cwd", "exe_dir",
 	"spawn_detached", "pid_alive", "proc_kill", "open_folder",
+	"errno", "errno_str", "time_format", "from_code",
 }
 
 // isBuiltinFunction checks if a function name is a built-in function
@@ -1449,6 +1493,12 @@ func checkUndeclaredIdentifiers(doc *Document) []protocol.Diagnostic {
 
 			// Skip underscore - it's used as a wildcard/default case
 			if identifierName == "_" {
+				return
+			}
+
+			// Compile-time namespace markers are not variables or imports;
+			// their calls resolve in codegen and need no declaration.
+			if identifierName == "reflect" || ahoy.IsStdlibNamespace(identifierName) {
 				return
 			}
 
@@ -2471,89 +2521,89 @@ func checkFunctionCallArgumentTypes(doc *Document) []protocol.Diagnostic {
 					mismatch := false
 					if allKnown {
 						for i := 0; i < len(expectedTypes) && i < len(actualTypes); i++ {
-						expected := expectedTypes[i]
-						actual := actualTypes[i]
+							expected := expectedTypes[i]
+							actual := actualTypes[i]
 
-						// Skip if either type is unknown, generic, any, or infer
-						if expected == "" || expected == "unknown" || actual == "unknown" || actual == "" ||
-							expected == "generic" || actual == "generic" ||
-							expected == "any" || actual == "any" ||
-							expected == "infer" || actual == "infer" {
-							continue
-						}
+							// Skip if either type is unknown, generic, any, or infer
+							if expected == "" || expected == "unknown" || actual == "unknown" || actual == "" ||
+								expected == "generic" || actual == "generic" ||
+								expected == "any" || actual == "any" ||
+								expected == "infer" || actual == "infer" {
+								continue
+							}
 
-						// Allow any numeric type to be used interchangeably (int, float, double)
-						// since they auto-cast in C codegen
-						numericTypes := map[string]bool{
-							"int": true, "float": true, "double": true,
-							"i8": true, "i16": true, "i32": true, "i64": true,
-							"u8": true, "u16": true, "u32": true, "u64": true,
-							"f32": true, "f64": true,
-						}
-						if numericTypes[expected] && numericTypes[actual] {
-							continue
-						}
+							// Allow any numeric type to be used interchangeably (int, float, double)
+							// since they auto-cast in C codegen
+							numericTypes := map[string]bool{
+								"int": true, "float": true, "double": true,
+								"i8": true, "i16": true, "i32": true, "i64": true,
+								"u8": true, "u16": true, "u32": true, "u64": true,
+								"f32": true, "f64": true,
+							}
+							if numericTypes[expected] && numericTypes[actual] {
+								continue
+							}
 
-						// Allow string to match char (C char* can accept string literals)
-						if expected == "char" && actual == "string" {
-							continue
-						}
+							// Allow string to match char (C char* can accept string literals)
+							if expected == "char" && actual == "string" {
+								continue
+							}
 
-						// Case-insensitive type match (handles Vector3 vs vector3 etc.)
-						if strings.EqualFold(expected, actual) {
-							continue
-						}
+							// Case-insensitive type match (handles Vector3 vs vector3 etc.)
+							if strings.EqualFold(expected, actual) {
+								continue
+							}
 
-						// C typedef aliases: `Camera` is `typedef Camera3D Camera`
-						// in raylib, so `camera` (from mapCTypeToAhoyType) must
-						// match `Camera3D` (from the declared variable type).
-						// Same for Texture2D vs Texture, Quaternion vs Vector4.
-						// NOTE: do NOT strip trailing digits here - that would
-						// conflate Vector2 with Vector3 / Camera2D with Camera3D.
-						if cTypedefCompatible(expected, actual, doc) {
-							continue
-						}
+							// C typedef aliases: `Camera` is `typedef Camera3D Camera`
+							// in raylib, so `camera` (from mapCTypeToAhoyType) must
+							// match `Camera3D` (from the declared variable type).
+							// Same for Texture2D vs Texture, Quaternion vs Vector4.
+							// NOTE: do NOT strip trailing digits here - that would
+							// conflate Vector2 with Vector3 / Camera2D with Camera3D.
+							if cTypedefCompatible(expected, actual, doc) {
+								continue
+							}
 
-						// Allow untyped containers to match typed ones:
-						// `array` matches `array[X]`, `dict` matches `dict[X,Y]`.
-						// The LSP's best-effort inference rarely recovers the
-						// element type, so a bare container type is not a real
-						// mismatch.
-						if (expected == "array" || strings.HasPrefix(expected, "array[")) &&
-							(actual == "array" || strings.HasPrefix(actual, "array[")) {
-							continue
-						}
-						if (expected == "dict" || strings.HasPrefix(expected, "dict[")) &&
-							(actual == "dict" || strings.HasPrefix(actual, "dict[")) {
-							continue
-						}
-						if actual == "object" || actual == "unknown" {
-							continue
-						}
+							// Allow untyped containers to match typed ones:
+							// `array` matches `array[X]`, `dict` matches `dict[X,Y]`.
+							// The LSP's best-effort inference rarely recovers the
+							// element type, so a bare container type is not a real
+							// mismatch.
+							if (expected == "array" || strings.HasPrefix(expected, "array[")) &&
+								(actual == "array" || strings.HasPrefix(actual, "array[")) {
+								continue
+							}
+							if (expected == "dict" || strings.HasPrefix(expected, "dict[")) &&
+								(actual == "dict" || strings.HasPrefix(actual, "dict[")) {
+								continue
+							}
+							if actual == "object" || actual == "unknown" {
+								continue
+							}
 
-						// Check for mismatch using type compatibility (handles aliases and unions)
-						compatible := false
-						if symbolTable != nil && symbolTable.GlobalScope != nil {
-							compatible = symbolTable.GlobalScope.TypesCompatible(expected, actual)
-						} else {
-							// Case-insensitive fallback when no symbol table scope
-							compatible = strings.EqualFold(expected, actual)
-						}
-						// Always allow case-insensitive match (handles Vector3 vs vector3)
-						if !compatible {
-							compatible = strings.EqualFold(expected, actual)
-						}
-						// C typedef aliases from imported headers
-						// (handles Camera vs Camera3D, Texture vs Texture2D, etc.)
-						if !compatible {
-							compatible = cTypedefCompatible(expected, actual, doc)
-						}
+							// Check for mismatch using type compatibility (handles aliases and unions)
+							compatible := false
+							if symbolTable != nil && symbolTable.GlobalScope != nil {
+								compatible = symbolTable.GlobalScope.TypesCompatible(expected, actual)
+							} else {
+								// Case-insensitive fallback when no symbol table scope
+								compatible = strings.EqualFold(expected, actual)
+							}
+							// Always allow case-insensitive match (handles Vector3 vs vector3)
+							if !compatible {
+								compatible = strings.EqualFold(expected, actual)
+							}
+							// C typedef aliases from imported headers
+							// (handles Camera vs Camera3D, Texture vs Texture2D, etc.)
+							if !compatible {
+								compatible = cTypedefCompatible(expected, actual, doc)
+							}
 
-						if !compatible {
-							mismatch = true
-							break
+							if !compatible {
+								mismatch = true
+								break
+							}
 						}
-					}
 					}
 					if mismatch {
 						// Build type list strings
@@ -2937,17 +2987,17 @@ func inferExpressionType(node *ahoy.ASTNode, doc *Document) string {
 	case ahoy.NODE_IDENTIFIER:
 		// Look up the identifier in the symbol table
 		if doc != nil && doc.SymbolTable != nil {
-		// Prefer position-aware lookup so local variables (e.g. `light: Node = nodes[i]`)
-		// resolve to their declared type instead of falling through to C defines.
-		if sym := doc.SymbolTable.LookupAtPosition(node.Value, node.Line, node.Column); sym != nil {
-			return sym.Type
-		}
-		if doc.SymbolTable.GlobalScope != nil {
-			if sym := doc.SymbolTable.GlobalScope.Lookup(node.Value); sym != nil {
+			// Prefer position-aware lookup so local variables (e.g. `light: Node = nodes[i]`)
+			// resolve to their declared type instead of falling through to C defines.
+			if sym := doc.SymbolTable.LookupAtPosition(node.Value, node.Line, node.Column); sym != nil {
 				return sym.Type
 			}
+			if doc.SymbolTable.GlobalScope != nil {
+				if sym := doc.SymbolTable.GlobalScope.Lookup(node.Value); sym != nil {
+					return sym.Type
+				}
+			}
 		}
-	}
 
 		// Check if it's a C #define constant
 		if doc != nil && doc.CHeaderGlobal != nil {
@@ -3094,6 +3144,18 @@ func mapCTypeToAhoyType(cType string) string {
 	// Handle pointers to types (like char* for string)
 	if strings.Contains(cType, "char") && strings.Contains(cType, "*") {
 		return "string"
+	}
+
+	// void* is a generic pointer (e.g. C's free(void*)), not the absence of
+	// a value. Mapping it to ahoy void makes every call like free(s) warn
+	// "expected [void] got [string]". Map it to any (unchecked) instead.
+	if strings.Contains(cType, "*") {
+		base := strings.ReplaceAll(cType, "*", "")
+		base = strings.TrimSpace(strings.TrimPrefix(base, "const "))
+		base = strings.TrimSpace(base)
+		if base == "void" {
+			return "any"
+		}
 	}
 
 	// Remove pointer notation for other types
