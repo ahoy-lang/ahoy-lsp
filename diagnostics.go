@@ -1246,9 +1246,14 @@ var builtinFunctions = []string{
 	"path_join", "path_parent", "path_name", "path_ends_with",
 	"fs_exists", "fs_is_dir", "fs_mkdir", "fs_mkdirp", "fs_write",
 	"fs_remove", "fs_copy", "fs_rename", "fs_list", "fs_mtime",
-	"fs_read_text",
+	"fs_read_text", "fs_read_bytes", "fs_write_bytes",
 	"clock_string", "clock_ms", "cwd", "exe_dir",
 	"spawn_detached", "pid_alive", "proc_kill", "open_folder",
+	"exec_capture", "shell_quote", "clipboard_set", "env_get",
+	"sb_new", "sb_add", "sb_add_int", "sb_add_float",
+	"sb_text", "sb_length", "sb_clear", "sb_free", "sb_save",
+	"ptr_u8_at", "ptr_set_u8", "ptr_i32_at", "ptr_set_i32",
+	"ptr_f32_at", "ptr_set_f32", "ptr_str_at",
 	"errno", "errno_str", "time_format", "from_code",
 }
 
