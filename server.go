@@ -247,7 +247,7 @@ func (s *Server) handleDidOpen(ctx context.Context, reply jsonrpc2.Replier, req 
 	}
 
 	// Safety check: prevent opening extremely large files
-	if len(params.TextDocument.Text) > 5000000 {
+	if len(params.TextDocument.Text) > maxDocumentBytes {
 		debugLog.Printf("File too large, skipping parsing: %d bytes", len(params.TextDocument.Text))
 		return reply(ctx, nil, fmt.Errorf("file too large"))
 	}
@@ -301,7 +301,7 @@ func (s *Server) handleDidOpen(ctx context.Context, reply jsonrpc2.Replier, req 
 		} else {
 			debugLog.Printf("Parsing completed successfully")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(requestTimeout):
 		debugLog.Printf("Parser timeout after 5 seconds!")
 		doc.Errors = []ahoy.ParseError{
 			{

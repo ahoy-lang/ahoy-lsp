@@ -112,7 +112,7 @@ func checkUnhandledMultiReturns(doc *Document) []protocol.Diagnostic {
 					diag := protocol.Diagnostic{
 						Range: protocol.Range{
 							Start: protocol.Position{Line: uint32(node.Line - 1), Character: 0},
-							End:   protocol.Position{Line: uint32(node.Line - 1), Character: 100},
+							End:   protocol.Position{Line: uint32(node.Line - 1), Character: diagnosticLineEnd},
 						},
 						Severity: protocol.DiagnosticSeverityError,
 						Source:   "ahoy",

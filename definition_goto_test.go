@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -209,5 +210,84 @@ $
 	}
 	if sym.Kind == SymbolKindParameter {
 		t.Errorf("resolved to a parameter instead of the local variable")
+	}
+}
+
+// Import statements must resolve to the imported file, not to a same-named
+// variable. Both the quoted path and the optional namespace are clickable.
+func TestGotoImportPathAndNamespace(t *testing.T) {
+	dir := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(dir, "engine"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		filepath.Join(dir, "lib.ahoy"):            "program p\n@ lib_fn || int:\n\treturn 1\n$\n",
+		filepath.Join(dir, "raylib.h"):            "int rl_test(void);\n",
+		filepath.Join(dir, "engine", "core.ahoy"): "program p\n@ engine_fn || int:\n\treturn 1\n$\n",
+		filepath.Join(dir, "main.ahoy"): `program p
+import "./lib.ahoy"
+import rl "./raylib.h"
+import "./engine"
+
+@ main || void:
+	print(lib_fn())
+	print(rl.rl_test())
+	print(engine_fn())
+$
+`,
+	}
+	for path, src := range files {
+		if err := os.WriteFile(path, []byte(src), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	_, doc := loadServerDoc(t, filepath.Join(dir, "main.ahoy"))
+
+	cases := []struct {
+		name      string
+		line, col int
+		want      string
+	}{
+		{"plain path", 1, 10, filepath.Join(dir, "lib.ahoy")},
+		{"namespace", 2, 8, filepath.Join(dir, "raylib.h")},
+		{"namespaced path", 2, 15, filepath.Join(dir, "raylib.h")},
+		{"directory package", 3, 12, filepath.Join(dir, "engine", "core.ahoy")},
+	}
+	for _, tc := range cases {
+		loc := importDefinitionLocation(doc, tc.line, tc.col)
+		if loc == nil {
+			t.Errorf("%s: goto on import returned nothing", tc.name)
+			continue
+		}
+		if got := string(loc.URI); got != "file://"+tc.want {
+			t.Errorf("%s: got %s, want file://%s", tc.name, got, tc.want)
+		}
+	}
+
+	// The `import` keyword itself is not a definition.
+	if loc := importDefinitionLocation(doc, 1, 2); loc != nil {
+		t.Errorf("goto on the import keyword should not resolve, got %s", loc.URI)
+	}
+}
+
+// The reported Bell case: goto on the raylib import path must open the
+// header, not report "no definition".
+func TestGotoBellRaylibImport(t *testing.T) {
+	path := filepath.Join("..", "bell", "editor", "settings.ahoy")
+	if _, err := os.Stat(path); err != nil {
+		t.Skip("bell editor not present")
+	}
+	_, doc := loadServerDoc(t, path)
+
+	// Line 3: import "../../ahoy/repos/raylib/src/raylib.h"
+	loc := importDefinitionLocation(doc, 2, 10)
+	if loc == nil {
+		t.Fatal("goto on the raylib import path found nothing")
+	}
+	want := filepath.Join("..", "ahoy", "repos", "raylib", "src", "raylib.h")
+	if !strings.HasSuffix(string(loc.URI), want) {
+		t.Errorf("import resolved to %s, want suffix %s", loc.URI, want)
 	}
 }

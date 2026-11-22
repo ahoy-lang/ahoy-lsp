@@ -44,7 +44,7 @@ func (s *Server) handleDidChange(ctx context.Context, reply jsonrpc2.Replier, re
 	docURI := params.TextDocument.URI
 
 	// Safety check: prevent extremely large files from causing issues
-	if len(newContent) > 5000000 {
+	if len(newContent) > maxDocumentBytes {
 		debugLog.Printf("File too large after change, skipping reparse: %d bytes", len(newContent))
 		return reply(ctx, nil, nil)
 	}
@@ -206,7 +206,7 @@ func (s *Server) runFullPass(docURI uri.URI, gen uint64) {
 		} else {
 			debugLog.Printf("Parsing completed on change")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(requestTimeout):
 		debugLog.Printf("Parser timeout on change after 5 seconds!")
 		newDoc.Errors = []ahoy.ParseError{
 			{

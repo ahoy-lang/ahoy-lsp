@@ -16,7 +16,7 @@ func checkBinaryOperationTypes(doc *Document) []protocol.Diagnostic {
 
 	var checkNode func(*ahoy.ASTNode, int)
 	checkNode = func(node *ahoy.ASTNode, depth int) {
-		if node == nil || depth > 500 {
+		if node == nil || depth > maxASTDepth {
 			return
 		}
 
@@ -88,7 +88,7 @@ func makeBinaryOpDiagnostic(lineNum int, message string) protocol.Diagnostic {
 	return protocol.Diagnostic{
 		Range: protocol.Range{
 			Start: protocol.Position{Line: uint32(lineNum - 1), Character: 0},
-			End:   protocol.Position{Line: uint32(lineNum - 1), Character: 100},
+			End:   protocol.Position{Line: uint32(lineNum - 1), Character: diagnosticLineEnd},
 		},
 		Severity: protocol.DiagnosticSeverityError,
 		Source:   "ahoy",

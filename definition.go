@@ -219,7 +219,7 @@ func getStdlibMethodLocation(methodName string, objectType string) *protocol.Loc
 				URI: protocol.URI("file://" + stdlibPath),
 				Range: protocol.Range{
 					Start: protocol.Position{Line: uint32(method.Line - 1), Character: 0},
-					End:   protocol.Position{Line: uint32(method.Line - 1), Character: 100},
+					End:   protocol.Position{Line: uint32(method.Line - 1), Character: diagnosticLineEnd},
 				},
 			}
 		}
@@ -230,7 +230,7 @@ func getStdlibMethodLocation(methodName string, objectType string) *protocol.Loc
 				URI: protocol.URI("file://" + stdlibPath),
 				Range: protocol.Range{
 					Start: protocol.Position{Line: uint32(method.Line - 1), Character: 0},
-					End:   protocol.Position{Line: uint32(method.Line - 1), Character: 100},
+					End:   protocol.Position{Line: uint32(method.Line - 1), Character: diagnosticLineEnd},
 				},
 			}
 		}
@@ -253,7 +253,7 @@ func getStdlibMethodLocation(methodName string, objectType string) *protocol.Loc
 				URI: protocol.URI("file://" + stdlibPath),
 				Range: protocol.Range{
 					Start: protocol.Position{Line: uint32(method.Line - 1), Character: 0},
-					End:   protocol.Position{Line: uint32(method.Line - 1), Character: 100},
+					End:   protocol.Position{Line: uint32(method.Line - 1), Character: diagnosticLineEnd},
 				},
 			}
 		}
@@ -263,7 +263,7 @@ func getStdlibMethodLocation(methodName string, objectType string) *protocol.Loc
 				URI: protocol.URI("file://" + stdlibPath),
 				Range: protocol.Range{
 					Start: protocol.Position{Line: uint32(method.Line - 1), Character: 0},
-					End:   protocol.Position{Line: uint32(method.Line - 1), Character: 100},
+					End:   protocol.Position{Line: uint32(method.Line - 1), Character: diagnosticLineEnd},
 				},
 			}
 		}
@@ -287,6 +287,111 @@ func resolveImportPath(importPath string, docURI protocol.URI) string {
 	return filepath.Clean(resolved)
 }
 
+// importDefinitionLocation maps a cursor on an import statement to the file
+// the import names. Both the quoted path and the optional namespace (the `rl`
+// in `import rl "raylib.h"`) resolve to the imported file. Directory imports
+// open the package's entry file so goto never lands on a directory URI.
+func importDefinitionLocation(doc *Document, line, character int) *protocol.Location {
+	if doc == nil || doc.AST == nil || line < 0 || line >= len(doc.Lines) {
+		return nil
+	}
+
+	var importNode *ahoy.ASTNode
+	for _, child := range doc.AST.Children {
+		if child.Type == ahoy.NODE_IMPORT_STATEMENT && child.Line == line+1 {
+			importNode = child
+			break
+		}
+	}
+	if importNode == nil {
+		return nil
+	}
+
+	lineText := doc.Lines[line]
+	firstQuote := strings.IndexByte(lineText, '"')
+	lastQuote := strings.LastIndexByte(lineText, '"')
+	onPath := firstQuote >= 0 && lastQuote > firstQuote &&
+		character >= firstQuote && character <= lastQuote+1
+
+	if !onPath {
+		// Namespace: only treat the cursor as the import alias when it is on
+		// the exact identifier token, not on the `import` keyword.
+		if importNode.DataType == "" {
+			return nil
+		}
+		word := getWordAtPosition(doc, line, character)
+		if word != importNode.DataType {
+			return nil
+		}
+	}
+
+	target := resolveImportTarget(importNode.Value, doc.URI)
+	if target == "" {
+		return nil
+	}
+	debugLog.Printf("Go to definition: import %q -> %s", importNode.Value, target)
+	return &protocol.Location{
+		URI: protocol.URI("file://" + target),
+		Range: protocol.Range{
+			Start: protocol.Position{Line: 0, Character: 0},
+			End:   protocol.Position{Line: 0, Character: 0},
+		},
+	}
+}
+
+// resolveImportTarget returns a concrete file for an import path. Missing
+// system headers are looked up in the same include directories the compiler
+// uses; directories resolve to the package entry file.
+func resolveImportTarget(importPath string, docURI protocol.URI) string {
+	resolved := resolveImportPath(importPath, docURI)
+	if info, err := os.Stat(resolved); err == nil {
+		if !info.IsDir() {
+			return resolved
+		}
+		return packageEntryFile(resolved)
+	}
+
+	// System C headers (`import "dirent.h"`, `import "sys/stat.h"`).
+	if strings.HasSuffix(importPath, ".h") && !filepath.IsAbs(importPath) {
+		for _, includeDir := range []string{
+			"/usr/include",
+			"/usr/local/include",
+			"/usr/include/x86_64-linux-gnu",
+		} {
+			candidate := filepath.Join(includeDir, importPath)
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+				return candidate
+			}
+		}
+	}
+	return ""
+}
+
+// packageEntryFile picks a deterministic entry file for a directory import.
+// `core.ahoy` and `main.ahoy` are the usual package roots in Ahoy projects;
+// when neither exists, the first .ahoy file in name order is used.
+func packageEntryFile(dir string) string {
+	base := filepath.Base(dir)
+	for _, name := range []string{"index.ahoy", "main.ahoy", base + ".ahoy", "core.ahoy"} {
+		candidate := filepath.Join(dir, name)
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".ahoy") {
+			continue
+		}
+		return filepath.Join(dir, entry.Name())
+	}
+	return ""
+}
+
 func (s *Server) handleDefinition(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) error {
 	var params protocol.DefinitionParams
 	if err := json.Unmarshal(req.Params(), &params); err != nil {
@@ -297,6 +402,14 @@ func (s *Server) handleDefinition(ctx context.Context, reply jsonrpc2.Replier, r
 	doc := s.getDocument(params.TextDocument.URI)
 	if doc == nil {
 		return reply(ctx, nil, nil)
+	}
+
+	// Import statements are not symbols: the quoted path and the optional
+	// namespace both point at the imported file. Handle them before the
+	// general word/symbol lookup, which would otherwise look for a variable
+	// named after the path's last component or the namespace.
+	if location := importDefinitionLocation(doc, int(params.Position.Line), int(params.Position.Character)); location != nil {
+		return reply(ctx, *location, nil)
 	}
 
 	// Check if cursor is on a $ (block end)
@@ -332,7 +445,7 @@ func (s *Server) handleDefinition(ctx context.Context, reply jsonrpc2.Replier, r
 						URI: protocol.URI("file://" + cFunc.File),
 						Range: protocol.Range{
 							Start: protocol.Position{Line: uint32(cFunc.Line - 1), Character: 0},
-							End:   protocol.Position{Line: uint32(cFunc.Line - 1), Character: 100},
+							End:   protocol.Position{Line: uint32(cFunc.Line - 1), Character: diagnosticLineEnd},
 						},
 					}
 					debugLog.Printf("Go to definition: C function %s -> %s:%d", word, cFunc.File, cFunc.Line)
@@ -357,7 +470,7 @@ func (s *Server) handleDefinition(ctx context.Context, reply jsonrpc2.Replier, r
 						URI: protocol.URI("file://" + cEnum.File),
 						Range: protocol.Range{
 							Start: protocol.Position{Line: uint32(enumLineNum - 1), Character: 0},
-							End:   protocol.Position{Line: uint32(enumLineNum - 1), Character: 100},
+							End:   protocol.Position{Line: uint32(enumLineNum - 1), Character: diagnosticLineEnd},
 						},
 					}
 					debugLog.Printf("Go to definition: C enum value %s -> %s:%d", word, cEnum.File, enumLineNum)
@@ -373,7 +486,7 @@ func (s *Server) handleDefinition(ctx context.Context, reply jsonrpc2.Replier, r
 					URI: protocol.URI("file://" + cDefine.File),
 					Range: protocol.Range{
 						Start: protocol.Position{Line: uint32(cDefine.Line - 1), Character: 0},
-						End:   protocol.Position{Line: uint32(cDefine.Line - 1), Character: 100},
+						End:   protocol.Position{Line: uint32(cDefine.Line - 1), Character: diagnosticLineEnd},
 					},
 				}
 				debugLog.Printf("Go to definition: C define %s -> %s:%d", word, cDefine.File, cDefine.Line)
@@ -390,7 +503,7 @@ func (s *Server) handleDefinition(ctx context.Context, reply jsonrpc2.Replier, r
 						URI: protocol.URI("file://" + cStruct.File),
 						Range: protocol.Range{
 							Start: protocol.Position{Line: uint32(cStruct.Line - 1), Character: 0},
-							End:   protocol.Position{Line: uint32(cStruct.Line - 1), Character: 100},
+							End:   protocol.Position{Line: uint32(cStruct.Line - 1), Character: diagnosticLineEnd},
 						},
 					}
 					debugLog.Printf("Go to definition: C struct %s -> %s:%d", word, cStruct.File, cStruct.Line)
@@ -407,7 +520,7 @@ func (s *Server) handleDefinition(ctx context.Context, reply jsonrpc2.Replier, r
 						URI: protocol.URI("file://" + typedef.File),
 						Range: protocol.Range{
 							Start: protocol.Position{Line: uint32(typedef.Line - 1), Character: 0},
-							End:   protocol.Position{Line: uint32(typedef.Line - 1), Character: 100},
+							End:   protocol.Position{Line: uint32(typedef.Line - 1), Character: diagnosticLineEnd},
 						},
 					}
 					debugLog.Printf("Go to definition: C typedef alias %s at %s:%d", word, typedef.File, typedef.Line)
@@ -429,7 +542,7 @@ func (s *Server) handleDefinition(ctx context.Context, reply jsonrpc2.Replier, r
 							URI: protocol.URI("file://" + resolvedPath),
 							Range: protocol.Range{
 								Start: protocol.Position{Line: uint32(cFunc.Line - 1), Character: 0},
-								End:   protocol.Position{Line: uint32(cFunc.Line - 1), Character: 100},
+								End:   protocol.Position{Line: uint32(cFunc.Line - 1), Character: diagnosticLineEnd},
 							},
 						}
 						debugLog.Printf("Go to definition: namespaced C function %s -> %s:%d", word, resolvedPath, cFunc.Line)
@@ -455,7 +568,7 @@ func (s *Server) handleDefinition(ctx context.Context, reply jsonrpc2.Replier, r
 							URI: protocol.URI("file://" + resolvedPath),
 							Range: protocol.Range{
 								Start: protocol.Position{Line: uint32(lineNum - 1), Character: 0},
-								End:   protocol.Position{Line: uint32(lineNum - 1), Character: 100},
+								End:   protocol.Position{Line: uint32(lineNum - 1), Character: diagnosticLineEnd},
 							},
 						}
 						debugLog.Printf("Go to definition: namespaced C enum value %s -> %s:%d", word, resolvedPath, lineNum)
@@ -474,7 +587,7 @@ func (s *Server) handleDefinition(ctx context.Context, reply jsonrpc2.Replier, r
 						URI: protocol.URI("file://" + resolvedPath),
 						Range: protocol.Range{
 							Start: protocol.Position{Line: uint32(cDefine.Line - 1), Character: 0},
-							End:   protocol.Position{Line: uint32(cDefine.Line - 1), Character: 100},
+							End:   protocol.Position{Line: uint32(cDefine.Line - 1), Character: diagnosticLineEnd},
 						},
 					}
 					debugLog.Printf("Go to definition: namespaced C define %s -> %s:%d", word, resolvedPath, cDefine.Line)
@@ -493,7 +606,7 @@ func (s *Server) handleDefinition(ctx context.Context, reply jsonrpc2.Replier, r
 							URI: protocol.URI("file://" + resolvedPath),
 							Range: protocol.Range{
 								Start: protocol.Position{Line: uint32(cStruct.Line - 1), Character: 0},
-								End:   protocol.Position{Line: uint32(cStruct.Line - 1), Character: 100},
+								End:   protocol.Position{Line: uint32(cStruct.Line - 1), Character: diagnosticLineEnd},
 							},
 						}
 						debugLog.Printf("Go to definition: namespaced C struct %s -> %s:%d", word, resolvedPath, cStruct.Line)
@@ -514,7 +627,7 @@ func (s *Server) handleDefinition(ctx context.Context, reply jsonrpc2.Replier, r
 								URI: protocol.URI("file://" + resolvedPath),
 								Range: protocol.Range{
 									Start: protocol.Position{Line: uint32(typedef.Line - 1), Character: 0},
-									End:   protocol.Position{Line: uint32(typedef.Line - 1), Character: 100},
+									End:   protocol.Position{Line: uint32(typedef.Line - 1), Character: diagnosticLineEnd},
 								},
 							}
 							debugLog.Printf("Go to definition: namespaced typedef alias %s at %s:%d", word, resolvedPath, typedef.Line)
@@ -557,7 +670,7 @@ func (s *Server) handleDefinition(ctx context.Context, reply jsonrpc2.Replier, r
 						URI: protocol.URI(defURI),
 						Range: protocol.Range{
 							Start: protocol.Position{Line: uint32(defLine - 1), Character: 0},
-							End:   protocol.Position{Line: uint32(defLine - 1), Character: 100},
+							End:   protocol.Position{Line: uint32(defLine - 1), Character: diagnosticLineEnd},
 						},
 					}
 					debugLog.Printf("Go to definition: member %s.%s -> %s:%d", objectType, word, defURI, defLine)
@@ -570,7 +683,7 @@ func (s *Server) handleDefinition(ctx context.Context, reply jsonrpc2.Replier, r
 						URI: protocol.URI(f.URI),
 						Range: protocol.Range{
 							Start: protocol.Position{Line: uint32(f.Line - 1), Character: 0},
-							End:   protocol.Position{Line: uint32(f.Line - 1), Character: 100},
+							End:   protocol.Position{Line: uint32(f.Line - 1), Character: diagnosticLineEnd},
 						},
 					}
 					debugLog.Printf("Go to definition: C struct field %s.%s -> %s:%d", objectType, word, f.URI, f.Line)
@@ -704,7 +817,7 @@ func getWordAtPosition(doc *Document, line, character int) string {
 	}
 
 	// Safety check on line length
-	if len(currentLine) > 10000 {
+	if len(currentLine) > maxLineLength {
 		return ""
 	}
 

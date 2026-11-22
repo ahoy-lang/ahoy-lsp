@@ -336,7 +336,7 @@ func splitLines(content string) []string {
 
 // monitorMemory periodically logs memory usage and forces GC if needed
 func monitorMemory() {
-	ticker := time.NewTicker(10 * time.Second)
+	ticker := time.NewTicker(memoryMonitorInterval)
 	defer ticker.Stop()
 
 	for range ticker.C {

@@ -184,7 +184,7 @@ func checkTypeTypos(doc *Document) []protocol.Diagnostic {
 				diag := protocol.Diagnostic{
 					Range: protocol.Range{
 						Start: protocol.Position{Line: uint32(node.Line - 1), Character: 0},
-						End:   protocol.Position{Line: uint32(node.Line - 1), Character: 100},
+						End:   protocol.Position{Line: uint32(node.Line - 1), Character: diagnosticLineEnd},
 					},
 					Severity: protocol.DiagnosticSeverityError,
 					Source:   "ahoy",
@@ -211,7 +211,7 @@ func checkTypeTypos(doc *Document) []protocol.Diagnostic {
 						diag := protocol.Diagnostic{
 							Range: protocol.Range{
 								Start: protocol.Position{Line: uint32(param.Line - 1), Character: 0},
-								End:   protocol.Position{Line: uint32(param.Line - 1), Character: 100},
+								End:   protocol.Position{Line: uint32(param.Line - 1), Character: diagnosticLineEnd},
 							},
 							Severity: protocol.DiagnosticSeverityError,
 							Source:   "ahoy",
@@ -238,7 +238,7 @@ func checkTypeTypos(doc *Document) []protocol.Diagnostic {
 				diag := protocol.Diagnostic{
 					Range: protocol.Range{
 						Start: protocol.Position{Line: uint32(node.Line - 1), Character: 0},
-						End:   protocol.Position{Line: uint32(node.Line - 1), Character: 100},
+						End:   protocol.Position{Line: uint32(node.Line - 1), Character: diagnosticLineEnd},
 					},
 					Severity: protocol.DiagnosticSeverityError,
 					Source:   "ahoy",
@@ -322,7 +322,7 @@ func checkObjectProperties(doc *Document, objNode *ahoy.ASTNode, typeName string
 						diag := protocol.Diagnostic{
 							Range: protocol.Range{
 								Start: protocol.Position{Line: uint32(prop.Line - 1), Character: 0},
-								End:   protocol.Position{Line: uint32(prop.Line - 1), Character: 100},
+								End:   protocol.Position{Line: uint32(prop.Line - 1), Character: diagnosticLineEnd},
 							},
 							Severity: protocol.DiagnosticSeverityError,
 							Source:   "ahoy",
@@ -434,7 +434,7 @@ func checkObjectProperties(doc *Document, objNode *ahoy.ASTNode, typeName string
 				diag := protocol.Diagnostic{
 					Range: protocol.Range{
 						Start: protocol.Position{Line: uint32(prop.Line - 1), Character: 0},
-						End:   protocol.Position{Line: uint32(prop.Line - 1), Character: 100},
+						End:   protocol.Position{Line: uint32(prop.Line - 1), Character: diagnosticLineEnd},
 					},
 					Severity: protocol.DiagnosticSeverityError,
 					Source:   "ahoy",
@@ -455,7 +455,7 @@ func findClosestProperty(typo string, validProps map[string]bool) string {
 
 	for prop := range validProps {
 		distance := levenshteinDistance(typo, prop)
-		if distance < minDistance && distance <= 3 {
+		if distance < minDistance && distance <= suggestionMaxDistance {
 			minDistance = distance
 			closestMatch = prop
 		}
@@ -538,7 +538,7 @@ func findClosestType(typo string, validTypes map[string]bool) string {
 	for validType := range validTypes {
 		distance := levenshteinDistance(typo, validType)
 		// Only suggest if distance is small (typo is close)
-		if distance < minDistance && distance <= 3 {
+		if distance < minDistance && distance <= suggestionMaxDistance {
 			minDistance = distance
 			closestMatch = validType
 		}

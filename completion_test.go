@@ -36,6 +36,13 @@ func TestStdlibNamespaceRegistry(t *testing.T) {
 	if !ahoy.IsStdlibNamespace("reflect") || ahoy.IsStdlibNamespace("not_a_namespace") {
 		t.Error("namespace recognition is wrong")
 	}
+	// Ungrouped built-ins live under std; existing groups keep their names.
+	if canonical, ok := ahoy.StdlibNamespaceFunction("std", "sb_add"); !ok || canonical != "sb_add" {
+		t.Errorf("std.sb_add resolved to %q,%v", canonical, ok)
+	}
+	if _, ok := ahoy.StdlibNamespaceFunction("std", "math"); ok {
+		t.Error("std.math must not exist; math is its own namespace")
+	}
 	// The reflect namespace has no stdlib functions; it folds at compile time.
 	if _, ok := ahoy.StdlibNamespaceFunction("reflect", "field_count"); ok {
 		t.Error("reflect calls must not resolve as stdlib calls")

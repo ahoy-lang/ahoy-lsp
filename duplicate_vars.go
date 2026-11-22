@@ -33,7 +33,7 @@ func checkDuplicateVariableDeclarations(doc *Document) []protocol.Diagnostic {
 		case ahoy.NODE_FUNCTION:
 			// Start a new scope for this function
 			funcVars := make(map[string]varDecl)
-			
+
 			// Add parameters to the function scope
 			if len(node.Children) > 0 && node.Children[0].Type == ahoy.NODE_BLOCK {
 				for _, param := range node.Children[0].Children {
@@ -96,10 +96,10 @@ func checkDuplicateVariableDeclarations(doc *Document) []protocol.Diagnostic {
 				if varName != "" && varName != "_" {
 					// DEBUG: Log what we're checking
 					if varName == "idx" || varName == "dir_row" || varName == "card_tex" {
-						debugLog.Printf("Checking %s at line %d, seenVars has %d entries, found=%v", 
+						debugLog.Printf("Checking %s at line %d, seenVars has %d entries, found=%v",
 							varName, node.Line, len(seenVars), seenVars[varName].line > 0)
 					}
-					
+
 					// Check if already declared in this scope
 					if existing, found := seenVars[varName]; found {
 						// Found a duplicate declaration
@@ -109,7 +109,7 @@ func checkDuplicateVariableDeclarations(doc *Document) []protocol.Diagnostic {
 						}
 						endChar := uint32(len(lineText))
 						if endChar == 0 {
-							endChar = uint32(len(varName) + 10)
+							endChar = uint32(len(varName) + diagnosticFallbackWidth)
 						}
 
 						diagnostic := protocol.Diagnostic{

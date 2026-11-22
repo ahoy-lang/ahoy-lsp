@@ -1279,12 +1279,12 @@ func (st *SymbolTable) findReferencesInNode(node *ahoy.ASTNode, name string, pos
 	}
 
 	// Prevent unbounded recursion and memory issues
-	if depth > 500 {
+	if depth > maxASTDepth {
 		return
 	}
 
 	// Limit number of results to prevent memory exhaustion
-	if len(*positions) > 100 {
+	if len(*positions) > maxSymbolPositions {
 		return
 	}
 
@@ -1294,7 +1294,7 @@ func (st *SymbolTable) findReferencesInNode(node *ahoy.ASTNode, name string, pos
 			Column: 0,
 		})
 		// Early exit if we have enough references
-		if len(*positions) > 100 {
+		if len(*positions) > maxSymbolPositions {
 			return
 		}
 	}

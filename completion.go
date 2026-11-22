@@ -35,7 +35,7 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 	currentLine := doc.Lines[params.Position.Line]
 
 	// Additional safety checks
-	if len(currentLine) > 10000 {
+	if len(currentLine) > maxLineLength {
 		return reply(ctx, protocol.CompletionList{Items: items}, nil)
 	}
 
@@ -186,7 +186,7 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 		}
 	}
 
-	// Compile-time namespaces: reflect, math, time, file, os, rand. These are
+	// Compile-time namespaces: reflect, math, time, file, os, rand, std. These are
 	// not packages (no import), so they are handled here before general dot
 	// completion, which would otherwise look for a variable of that name.
 	if params.Position.Character > 0 {

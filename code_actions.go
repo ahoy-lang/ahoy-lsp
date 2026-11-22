@@ -110,8 +110,8 @@ func generateQuickFixes(doc *Document, diagnostic protocol.Diagnostic) []protoco
 	message := diagnostic.Message
 
 	// Fix misplaced program declaration
-	if strings.Contains(message, "Program declaration must be on the first line") || 
-	   (diagnostic.Code == "program-position") {
+	if strings.Contains(message, "Program declaration must be on the first line") ||
+		(diagnostic.Code == "program-position") {
 		action := createMoveProgramToTopAction(doc, diagnostic)
 		if action != nil {
 			actions = append(actions, *action)
@@ -204,7 +204,7 @@ func generateQuickFixes(doc *Document, diagnostic protocol.Diagnostic) []protoco
 			if colonIdx >= 0 && colonIdx < len(lineText) {
 				// Check if it's followed by a type (letter or digit)
 				// If so, skip to the next :
-				if colonIdx+1 < len(lineText) && (lineText[colonIdx+1] >= 'A' && lineText[colonIdx+1] <= 'Z' || 
+				if colonIdx+1 < len(lineText) && (lineText[colonIdx+1] >= 'A' && lineText[colonIdx+1] <= 'Z' ||
 					lineText[colonIdx+1] >= 'a' && lineText[colonIdx+1] <= 'z') {
 					// This is a type annotation like var:type= , find the = after type
 					equalIdx := strings.Index(lineText[colonIdx:], "=")
@@ -212,7 +212,7 @@ func generateQuickFixes(doc *Document, diagnostic protocol.Diagnostic) []protoco
 						colonIdx = colonIdx + equalIdx
 					}
 				}
-				
+
 				newText := lineText[:colonIdx] + "=" + lineText[colonIdx+1:]
 				action := protocol.CodeAction{
 					Title: "Change ':' to '=' (reassignment)",
@@ -306,14 +306,14 @@ func generateContextActions(doc *Document, rng protocol.Range) []protocol.CodeAc
 	}
 
 	line := doc.Lines[rng.Start.Line]
-	
+
 	// Sanity check line length to prevent issues
-	if len(line) > 10000 {
+	if len(line) > maxLineLength {
 		return actions
 	}
 
 	// Sanity check line length to prevent issues
-	if len(line) > 5000 {
+	if len(line) > maxCodeActionLineLength {
 		return actions
 	}
 

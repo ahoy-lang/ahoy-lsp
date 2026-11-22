@@ -43,7 +43,7 @@ func resolveAllInferReturnTypes(ast *ahoy.ASTNode, doc *Document) map[string][]s
 
 	// Now resolve functions with 'infer' return types
 	// We may need multiple passes if functions depend on each other
-	maxPasses := 10
+	maxPasses := inferReturnMaxPasses
 	changed := true
 	for pass := 0; pass < maxPasses && changed; pass++ {
 		changed = false

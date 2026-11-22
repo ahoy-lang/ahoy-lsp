@@ -325,37 +325,37 @@ func checkConstReassignment(doc *Document) []protocol.Diagnostic {
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
@@ -374,7 +374,7 @@ func checkConstReassignment(doc *Document) []protocol.Diagnostic {
 					}
 					endChar := uint32(len(lineText))
 					if endChar == 0 {
-						endChar = uint32(len(varName) + 10)
+						endChar = uint32(len(varName) + diagnosticFallbackWidth)
 					}
 
 					diagnostic := protocol.Diagnostic{
@@ -411,7 +411,7 @@ func checkConstReassignment(doc *Document) []protocol.Diagnostic {
 					}
 					endChar := uint32(len(lineText))
 					if endChar == 0 {
-						endChar = uint32(len(varName) + 10)
+						endChar = uint32(len(varName) + diagnosticFallbackWidth)
 					}
 
 					diagnostic := protocol.Diagnostic{
@@ -448,7 +448,7 @@ func checkConstReassignment(doc *Document) []protocol.Diagnostic {
 					}
 					endChar := uint32(len(lineText))
 					if endChar == 0 {
-						endChar = uint32(len(constName) + 10)
+						endChar = uint32(len(constName) + diagnosticFallbackWidth)
 					}
 
 					diagnostic := protocol.Diagnostic{
@@ -498,7 +498,7 @@ func checkConstMethodCalls(doc *Document) []protocol.Diagnostic {
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
@@ -601,7 +601,7 @@ func checkInvalidMethodCalls(doc *Document) []protocol.Diagnostic {
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
@@ -681,7 +681,7 @@ func checkInvalidMethodCalls(doc *Document) []protocol.Diagnostic {
 				if !methodExists {
 					// Method doesn't exist - find similar method using Levenshtein distance
 					bestMatch := ""
-					bestDistance := 1000000
+					bestDistance := levenshteinMaxDistance
 
 					for _, validMethod := range validMethods {
 						distance := levenshteinDistance(methodName, validMethod)
@@ -696,9 +696,9 @@ func checkInvalidMethodCalls(doc *Document) []protocol.Diagnostic {
 
 					// Suggest similar method if distance is reasonable
 					// Threshold: max 3 edits or 40% of method name length
-					threshold := 3
-					if len(methodName) > 7 {
-						threshold = (len(methodName) * 2) / 5
+					threshold := suggestionMaxDistance
+					if len(methodName) > suggestionWideCutoff {
+						threshold = (len(methodName) * suggestionWideMultiplier) / suggestionWideDivisor
 					}
 
 					if bestDistance <= threshold && bestMatch != "" {
@@ -761,37 +761,37 @@ func checkReturnTypeViolations(doc *Document) []protocol.Diagnostic {
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
@@ -983,37 +983,37 @@ func checkEnumDuplicates(doc *Document) []protocol.Diagnostic {
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
@@ -1041,7 +1041,7 @@ func checkEnumDuplicates(doc *Document) []protocol.Diagnostic {
 						}
 						endChar := uint32(len(lineText))
 						if endChar == 0 {
-							endChar = uint32(len(memberName) + 10)
+							endChar = uint32(len(memberName) + diagnosticFallbackWidth)
 						}
 
 						diagnostic := protocol.Diagnostic{
@@ -1095,7 +1095,7 @@ func checkEnumNameDuplicates(doc *Document) []protocol.Diagnostic {
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
@@ -1126,7 +1126,7 @@ func checkEnumNameDuplicates(doc *Document) []protocol.Diagnostic {
 				}
 				endChar := uint32(len(lineText))
 				if endChar == 0 {
-					endChar = uint32(len(enumName) + 10)
+					endChar = uint32(len(enumName) + diagnosticFallbackWidth)
 				}
 
 				diagnostic := protocol.Diagnostic{
@@ -1270,7 +1270,7 @@ func isBuiltinFunction(name string) bool {
 // findSimilarFunction finds the most similar function name using Levenshtein distance
 func findSimilarFunction(name string, availableFuncs []string) (string, int) {
 	bestMatch := ""
-	bestDistance := 1000000
+	bestDistance := levenshteinMaxDistance
 
 	for _, funcName := range availableFuncs {
 		distance := levenshteinDistance(name, funcName)
@@ -1333,15 +1333,19 @@ func checkUndefinedFunctions(doc *Document) []protocol.Diagnostic {
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		if node.Type == ahoy.NODE_CALL {
 			funcName := node.Value
 
-			// Check if function exists (built-in or user-defined or C import)
-			if !isBuiltinFunction(funcName) {
+			// Check if function exists (built-in or user-defined or C import).
+			// IsBuiltinCallName is the front end's authoritative registry;
+			// consulting it too keeps this check from drifting behind
+			// stdlib.go (the old local list produced false "sb_add func not
+			// found" diagnostics for built-ins it had not copied yet).
+			if !isBuiltinFunction(funcName) && !ahoy.IsBuiltinCallName(funcName) {
 				// Look the name up at the call site: a function-typed local or
 				// parameter (f: fn(int)->int) is callable too. The merged package
 				// table can carry a sibling file's scope whose line range overlaps
@@ -1377,16 +1381,16 @@ func checkUndefinedFunctions(doc *Document) []protocol.Diagnostic {
 					}
 					endChar := uint32(len(lineText))
 					if endChar == 0 {
-						endChar = uint32(len(funcName) + 10)
+						endChar = uint32(len(funcName) + diagnosticFallbackWidth)
 					}
 
 					message := funcName + " func not found"
 
 					// If we found a similar function within reasonable distance, suggest it
 					// Threshold: max 3 edits or 30% of the function name length
-					threshold := 3
-					if len(funcName) > 10 {
-						threshold = len(funcName) / 3
+					threshold := suggestionMaxDistance
+					if len(funcName) > suggestionLongNameCutoff {
+						threshold = len(funcName) / suggestionLongNameDivisor
 					}
 
 					if distance <= threshold && similarFunc != "" {
@@ -1454,37 +1458,37 @@ func checkUndeclaredIdentifiers(doc *Document) []protocol.Diagnostic {
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
@@ -1504,6 +1508,14 @@ func checkUndeclaredIdentifiers(doc *Document) []protocol.Diagnostic {
 			// Compile-time namespace markers are not variables or imports;
 			// their calls resolve in codegen and need no declaration.
 			if identifierName == "reflect" || ahoy.IsStdlibNamespace(identifierName) {
+				return
+			}
+
+			// Built-in functions are resolvable names without a declaration
+			// in the program. Without this, any path that visits the callee as
+			// an identifier reports "sb_add not found" for a function that is
+			// defined in the stdlib and compiles fine.
+			if ahoy.IsBuiltinCallName(identifierName) || isBuiltinFunction(identifierName) {
 				return
 			}
 
@@ -1600,7 +1612,7 @@ func checkUndeclaredIdentifiers(doc *Document) []protocol.Diagnostic {
 							diagnostics = append(diagnostics, protocol.Diagnostic{
 								Range: protocol.Range{
 									Start: protocol.Position{Line: uint32(node.Line - 1), Character: 0},
-									End:   protocol.Position{Line: uint32(node.Line - 1), Character: 100},
+									End:   protocol.Position{Line: uint32(node.Line - 1), Character: diagnosticLineEnd},
 								},
 								Severity: protocol.DiagnosticSeverityError,
 								Source:   "ahoy-lsp",
@@ -1689,7 +1701,7 @@ func checkUndeclaredIdentifiers(doc *Document) []protocol.Diagnostic {
 				// Find the best match using Levenshtein distance
 				message := identifierName + " not found"
 				bestMatch := ""
-				bestDistance := 1000000
+				bestDistance := levenshteinMaxDistance
 
 				for _, name := range availableIdentifiers {
 					distance := levenshteinDistance(identifierName, name)
@@ -1701,9 +1713,9 @@ func checkUndeclaredIdentifiers(doc *Document) []protocol.Diagnostic {
 
 				// Suggest similar identifier if distance is reasonable
 				// Threshold: max 3 edits or 40% of identifier name length
-				threshold := 3
-				if len(identifierName) > 7 {
-					threshold = (len(identifierName) * 2) / 5
+				threshold := suggestionMaxDistance
+				if len(identifierName) > suggestionWideCutoff {
+					threshold = (len(identifierName) * suggestionWideMultiplier) / suggestionWideDivisor
 				}
 
 				if bestDistance <= threshold && bestMatch != "" {
@@ -1716,7 +1728,7 @@ func checkUndeclaredIdentifiers(doc *Document) []protocol.Diagnostic {
 				}
 				endChar := uint32(len(lineText))
 				if endChar == 0 {
-					endChar = uint32(len(identifierName) + 10)
+					endChar = uint32(len(identifierName) + diagnosticFallbackWidth)
 				}
 
 				diagnostic := protocol.Diagnostic{
@@ -1849,7 +1861,12 @@ func checkUndeclaredIdentifiers(doc *Document) []protocol.Diagnostic {
 			}
 			return
 
-		case ahoy.NODE_ENUM_DECLARATION, ahoy.NODE_STRUCT_DECLARATION:
+		case ahoy.NODE_ENUM_DECLARATION, ahoy.NODE_STRUCT_DECLARATION,
+			ahoy.NODE_CONTRACT_DECLARATION:
+			// Declarations are not uses. Contract methods have no bodies;
+			// their method and parameter names are declarations, not
+			// unresolved variables. The generated table and wrappers are
+			// checked at Contract.from(value) by the compiler.
 			return
 
 		case ahoy.NODE_ARRAY_ACCESS:
@@ -1893,7 +1910,7 @@ func checkUndeclaredIdentifiers(doc *Document) []protocol.Diagnostic {
 					// Find best match using Levenshtein distance
 					message := varName + " not found"
 					bestMatch := ""
-					bestDistance := 1000000
+					bestDistance := levenshteinMaxDistance
 
 					for _, name := range availableIdentifiers {
 						distance := levenshteinDistance(varName, name)
@@ -1904,9 +1921,9 @@ func checkUndeclaredIdentifiers(doc *Document) []protocol.Diagnostic {
 					}
 
 					// Suggest similar identifier if distance is reasonable
-					threshold := 3
-					if len(varName) > 7 {
-						threshold = (len(varName) * 2) / 5
+					threshold := suggestionMaxDistance
+					if len(varName) > suggestionWideCutoff {
+						threshold = (len(varName) * suggestionWideMultiplier) / suggestionWideDivisor
 					}
 
 					if bestDistance <= threshold && bestMatch != "" {
@@ -1919,7 +1936,7 @@ func checkUndeclaredIdentifiers(doc *Document) []protocol.Diagnostic {
 					}
 					endChar := uint32(len(lineText))
 					if endChar == 0 {
-						endChar = uint32(len(varName) + 10)
+						endChar = uint32(len(varName) + diagnosticFallbackWidth)
 					}
 
 					diagnostic := protocol.Diagnostic{
@@ -2138,6 +2155,13 @@ func checkFunctionCallArgumentCounts(doc *Document) []protocol.Diagnostic {
 	if doc.CHeaderGlobal != nil {
 		for cFuncName, cFunc := range doc.CHeaderGlobal.Functions {
 			snakeName := ahoy.PascalToSnake(cFuncName)
+			// A package function with the same snake_case name shadows the C
+			// import (Bell's sdl_maximize_window wraps SDL_MaximizeWindow and
+			// takes no window argument). Keep the Ahoy signature already
+			// collected above instead of replacing it with the C prototype.
+			if _, exists := funcSignatures[snakeName]; exists {
+				continue
+			}
 			sig := &FunctionSignature{
 				Name:           snakeName,
 				ReturnType:     cFunc.ReturnType,
@@ -2159,6 +2183,9 @@ func checkFunctionCallArgumentCounts(doc *Document) []protocol.Diagnostic {
 	for _, headerInfo := range doc.CHeaders {
 		for cFuncName, cFunc := range headerInfo.Functions {
 			snakeName := ahoy.PascalToSnake(cFuncName)
+			if _, exists := funcSignatures[snakeName]; exists {
+				continue
+			}
 			sig := &FunctionSignature{
 				Name:           snakeName,
 				ReturnType:     cFunc.ReturnType,
@@ -2246,7 +2273,7 @@ func checkFunctionCallArgumentCounts(doc *Document) []protocol.Diagnostic {
 					}
 					endChar := uint32(len(lineText))
 					if endChar == 0 {
-						endChar = uint32(len(funcName) + 10)
+						endChar = uint32(len(funcName) + diagnosticFallbackWidth)
 					}
 
 					diagnostic := protocol.Diagnostic{
@@ -2344,6 +2371,9 @@ func checkFunctionCallArgumentTypes(doc *Document) []protocol.Diagnostic {
 	if doc.CHeaderGlobal != nil {
 		for cFuncName, cFunc := range doc.CHeaderGlobal.Functions {
 			snakeName := ahoy.PascalToSnake(cFuncName)
+			if _, exists := funcSignatures[snakeName]; exists {
+				continue
+			}
 			sig := &FunctionSignature{
 				Name:           snakeName,
 				ReturnType:     cFunc.ReturnType,
@@ -2367,6 +2397,9 @@ func checkFunctionCallArgumentTypes(doc *Document) []protocol.Diagnostic {
 	for _, cHeader := range doc.CHeaders {
 		for cFuncName, cFunc := range cHeader.Functions {
 			snakeName := ahoy.PascalToSnake(cFuncName)
+			if _, exists := funcSignatures[snakeName]; exists {
+				continue
+			}
 			sig := &FunctionSignature{
 				Name:           snakeName,
 				ReturnType:     cFunc.ReturnType,
@@ -2480,7 +2513,7 @@ func checkFunctionCallArgumentTypes(doc *Document) []protocol.Diagnostic {
 													}
 													endChar := uint32(len(lineText))
 													if endChar == 0 {
-														endChar = uint32(len(funcName) + 10)
+														endChar = uint32(len(funcName) + diagnosticFallbackWidth)
 													}
 
 													diagnostic := protocol.Diagnostic{
@@ -2642,7 +2675,7 @@ func checkFunctionCallArgumentTypes(doc *Document) []protocol.Diagnostic {
 						}
 						endChar := uint32(len(lineText))
 						if endChar == 0 {
-							endChar = uint32(len(funcName) + 10)
+							endChar = uint32(len(funcName) + diagnosticFallbackWidth)
 						}
 
 						diagnostic := protocol.Diagnostic{
@@ -2733,37 +2766,37 @@ func checkTypeMismatches(doc *Document) []protocol.Diagnostic {
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
 		// Prevent excessive recursion
-		if depth > 500 {
+		if depth > maxASTDepth {
 			return
 		}
 
@@ -3363,7 +3396,7 @@ func checkDeferFreeReturns(doc *Document) []protocol.Diagnostic {
 								diagnostics = append(diagnostics, protocol.Diagnostic{
 									Range: protocol.Range{
 										Start: protocol.Position{Line: uint32(n.Line - 1), Character: 0},
-										End:   protocol.Position{Line: uint32(n.Line - 1), Character: 100},
+										End:   protocol.Position{Line: uint32(n.Line - 1), Character: diagnosticLineEnd},
 									},
 									Severity: protocol.DiagnosticSeverityError,
 									Source:   "ahoy-lsp",
@@ -3639,7 +3672,7 @@ func checkRedundantDeferFrees(doc *Document) []protocol.Diagnostic {
 					diag := protocol.Diagnostic{
 						Range: protocol.Range{
 							Start: protocol.Position{Line: uint32(line - 1), Character: 0},
-							End:   protocol.Position{Line: uint32(line - 1), Character: 100},
+							End:   protocol.Position{Line: uint32(line - 1), Character: diagnosticLineEnd},
 						},
 						Severity: protocol.DiagnosticSeverityInformation,
 						Source:   "ahoy",
@@ -3759,7 +3792,7 @@ func checkInvalidFreeOperations(doc *Document) []protocol.Diagnostic {
 								diag := protocol.Diagnostic{
 									Range: protocol.Range{
 										Start: protocol.Position{Line: uint32(n.Line - 1), Character: 0},
-										End:   protocol.Position{Line: uint32(n.Line - 1), Character: 100},
+										End:   protocol.Position{Line: uint32(n.Line - 1), Character: diagnosticLineEnd},
 									},
 									Severity: protocol.DiagnosticSeverityError,
 									Source:   "ahoy",
@@ -3773,7 +3806,7 @@ func checkInvalidFreeOperations(doc *Document) []protocol.Diagnostic {
 								diag := protocol.Diagnostic{
 									Range: protocol.Range{
 										Start: protocol.Position{Line: uint32(n.Line - 1), Character: 0},
-										End:   protocol.Position{Line: uint32(n.Line - 1), Character: 100},
+										End:   protocol.Position{Line: uint32(n.Line - 1), Character: diagnosticLineEnd},
 									},
 									Severity: protocol.DiagnosticSeverityError,
 									Source:   "ahoy",
@@ -3795,7 +3828,7 @@ func checkInvalidFreeOperations(doc *Document) []protocol.Diagnostic {
 							diag := protocol.Diagnostic{
 								Range: protocol.Range{
 									Start: protocol.Position{Line: uint32(n.Line - 1), Character: 0},
-									End:   protocol.Position{Line: uint32(n.Line - 1), Character: 100},
+									End:   protocol.Position{Line: uint32(n.Line - 1), Character: diagnosticLineEnd},
 								},
 								Severity: protocol.DiagnosticSeverityError,
 								Source:   "ahoy",
@@ -3809,7 +3842,7 @@ func checkInvalidFreeOperations(doc *Document) []protocol.Diagnostic {
 							diag := protocol.Diagnostic{
 								Range: protocol.Range{
 									Start: protocol.Position{Line: uint32(n.Line - 1), Character: 0},
-									End:   protocol.Position{Line: uint32(n.Line - 1), Character: 100},
+									End:   protocol.Position{Line: uint32(n.Line - 1), Character: diagnosticLineEnd},
 								},
 								Severity: protocol.DiagnosticSeverityError,
 								Source:   "ahoy",

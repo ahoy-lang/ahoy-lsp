@@ -26,7 +26,7 @@ func (s *Server) handleHover(ctx context.Context, reply jsonrpc2.Replier, req js
 	}
 
 	// Safety check: prevent processing huge files
-	if len(doc.Content) > 1000000 {
+	if len(doc.Content) > maxHoverBytes {
 		return reply(ctx, nil, nil)
 	}
 
