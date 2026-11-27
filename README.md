@@ -31,6 +31,7 @@ ahoy-lang/
 - ✅ **Go to Definition** - Navigate to symbol definitions
 - ✅ **Document Symbols** - Outline view of code structure
 - ✅ **Code Actions** - Quick fixes for common issues
+- ✅ **Formatting** - Format the whole document with the shared Ahoy formatter
 - 🚧 **Semantic Tokens** - Semantic syntax highlighting (disabled, needs column tracking)
 - 🚧 **Cross-file Features** - Workspace-wide symbols, references, rename (future)
 
@@ -292,7 +293,6 @@ grep "replace" go.mod
 ### Long Term
 - [ ] Cross-file type inference
 - [ ] Workspace-wide diagnostics
-- [ ] Code formatting
 - [ ] Refactoring actions
 - [ ] Debugger protocol support
 - [ ] Publish to GitHub and remove replace directive

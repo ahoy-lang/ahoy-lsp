@@ -34,12 +34,12 @@ func (s *Server) handlePrepareRename(ctx context.Context, reply jsonrpc2.Replier
 	lineText := doc.Lines[params.Position.Line]
 	start := int(params.Position.Character)
 	end := int(params.Position.Character)
-	
+
 	// Move start backward to find word start (including underscores)
 	for start > 0 && isIdentifierCharRename(rune(lineText[start-1])) {
 		start--
 	}
-	
+
 	// Move end forward to find word end (including underscores)
 	for end < len(lineText) && isIdentifierCharRename(rune(lineText[end])) {
 		end++
@@ -81,7 +81,7 @@ func (s *Server) handleRename(ctx context.Context, reply jsonrpc2.Replier, req j
 
 	// Find all references to this symbol (includes declaration)
 	locations := s.findAllReferences(doc, symbol.Name, symbol.Kind)
-	
+
 	// Add the declaration location if we have it
 	if symbol.Line > 0 {
 		// Column is 1-based in AST, LSP expects 0-based
@@ -98,7 +98,7 @@ func (s *Server) handleRename(ctx context.Context, reply jsonrpc2.Replier, req j
 		}
 		locations = append(locations, declLocation)
 	}
-	
+
 	// Deduplicate locations
 	seen := make(map[string]bool)
 	uniqueLocations := []protocol.Location{}
@@ -118,7 +118,7 @@ func (s *Server) handleRename(ctx context.Context, reply jsonrpc2.Replier, req j
 			NewText: params.NewName,
 		})
 	}
-	
+
 	// Sort edits from end to start for each URI
 	for uri := range changes {
 		edits := changes[uri]
@@ -246,69 +246,69 @@ func (s *Server) findAllReferences(doc *Document, name string, kind SymbolKind) 
 
 		// Check various node types that can reference the symbol
 		shouldAdd := false
-		
+
 		switch node.Type {
 		case ahoy.NODE_IDENTIFIER:
 			// Variable/function references
 			if node.Value == name {
 				shouldAdd = true
 			}
-			
+
 		case ahoy.NODE_MEMBER_ACCESS:
 			// Struct member access (obj.field)
 			if node.Value == name {
 				shouldAdd = true
 			}
-			
+
 		case ahoy.NODE_FUNCTION:
 			// Function declarations
 			if node.Value == name {
 				shouldAdd = true
 			}
-			
+
 		case ahoy.NODE_STRUCT_DECLARATION:
 			// Struct declarations
 			if node.Value == name {
 				shouldAdd = true
 			}
-			
+
 		case ahoy.NODE_ENUM_DECLARATION:
 			// Enum declarations
 			if node.Value == name {
 				shouldAdd = true
 			}
-			
+
 		case ahoy.NODE_CONSTANT_DECLARATION:
 			// Constant declarations
 			if node.Value == name {
 				shouldAdd = true
 			}
-			
+
 		case ahoy.NODE_ASSIGNMENT:
 			// Variable assignments - check the left side
 			if node.Value == name {
 				shouldAdd = true
 			}
-			
+
 		case ahoy.NODE_VARIABLE_DECLARATION:
 			// Variable declarations
 			if node.Value == name {
 				shouldAdd = true
 			}
 		}
-		
+
 		if shouldAdd && node.Line > 0 && node.Line <= len(doc.Lines) {
 			// Find the actual position of the name in the source line
 			lineIndex := node.Line - 1
 			line := doc.Lines[lineIndex]
-			
+
 			// Use the node's column if available, otherwise search for all occurrences
 			if node.Column > 0 {
 				// Node has column information, use it directly
 				// Column is 1-based, LSP expects 0-based
 				charPos := node.Column - 1
 				posKey := fmt.Sprintf("%d:%d", lineIndex, charPos)
-				
+
 				if !addedPositions[posKey] {
 					addedPositions[posKey] = true
 					locations = append(locations, protocol.Location{
@@ -323,17 +323,17 @@ func (s *Server) findAllReferences(doc *Document, name string, kind SymbolKind) 
 				// No column info, search for ALL occurrences on this line
 				// Only do this once per line to avoid duplicates
 				searchedLines[lineIndex] = true
-				
+
 				for i := 0; i <= len(line)-len(name); i++ {
 					if strings.HasPrefix(line[i:], name) {
 						// Verify it's a complete word (check boundaries including underscores)
 						isWordStart := i == 0 || !isIdentifierCharRename(rune(line[i-1]))
 						isWordEnd := i+len(name) >= len(line) || !isIdentifierCharRename(rune(line[i+len(name)]))
-						
+
 						if isWordStart && isWordEnd {
 							// Create unique key for this position
 							posKey := fmt.Sprintf("%d:%d", lineIndex, i)
-							
+
 							// Only add if we haven't added this position yet
 							if !addedPositions[posKey] {
 								addedPositions[posKey] = true
@@ -425,11 +425,12 @@ func (s *Server) handleFormatting(ctx context.Context, reply jsonrpc2.Replier, r
 
 	doc := s.getDocument(params.TextDocument.URI)
 	if doc == nil {
-		return reply(ctx, nil, nil)
+		return reply(ctx, []protocol.TextEdit{}, nil)
 	}
 
-	// Format the document using the Ahoy formatter
-	// For now, return code as-is (formatter not yet implemented)
-	debugLog.Printf("Format requested but formatter not yet implemented")
-	return reply(ctx, []protocol.TextEdit{}, nil)
+	// Use the shared formatter implementation (ahoy.FormatSource) so the LSP
+	// and `ahoy-bin -format` produce identical output.
+	edits := formattingEdits(doc.Content)
+	debugLog.Printf("Format requested: %d edit(s)", len(edits))
+	return reply(ctx, edits, nil)
 }
