@@ -55,17 +55,17 @@ func checkDuplicateVariableDeclarations(doc *Document) []protocol.Diagnostic {
 
 		case ahoy.NODE_IF_STATEMENT:
 			// Handle if/else branches - allow same variable in each branch if not already in parent scope
-			debugLog.Printf("Found NODE_IF_STATEMENT at line %d, inFunction=%v, seenVars=%v", node.Line, inFunction, seenVars != nil)
+			debugf("Found NODE_IF_STATEMENT at line %d, inFunction=%v, seenVars=%v", node.Line, inFunction, seenVars != nil)
 			if inFunction && seenVars != nil {
 				// Process if/elif/else branches separately to allow same variable in each
-				debugLog.Printf("Processing %d if/else branches", len(node.Children))
+				debugf("Processing %d if/else branches", len(node.Children))
 				for i, child := range node.Children {
 					// Each branch gets its own scope (copy of parent scope)
 					branchVars := make(map[string]varDecl)
 					for k, v := range seenVars {
 						branchVars[k] = v
 					}
-					debugLog.Printf("Processing branch %d with %d parent vars", i, len(seenVars))
+					debugf("Processing branch %d with %d parent vars", i, len(seenVars))
 					checkNode(child, inFunction, branchVars)
 				}
 				return
@@ -96,7 +96,7 @@ func checkDuplicateVariableDeclarations(doc *Document) []protocol.Diagnostic {
 				if varName != "" && varName != "_" {
 					// DEBUG: Log what we're checking
 					if varName == "idx" || varName == "dir_row" || varName == "card_tex" {
-						debugLog.Printf("Checking %s at line %d, seenVars has %d entries, found=%v",
+						debugf("Checking %s at line %d, seenVars has %d entries, found=%v",
 							varName, node.Line, len(seenVars), seenVars[varName].line > 0)
 					}
 

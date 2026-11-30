@@ -3,8 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -17,20 +17,24 @@ import (
 )
 
 type Document struct {
-	URI            uri.URI
-	Content        string
-	Lines          []string // Cached split lines
-	Version        int32
-	Tokens         []ahoy.Token
-	AST            *ahoy.ASTNode
-	Errors         []ahoy.ParseError
-	SymbolTable    *SymbolTable
-	CHeaders       map[string]*ahoy.CHeaderInfo // namespace -> C header info
-	CHeaderGlobal  *ahoy.CHeaderInfo            // Global C header imports
-	ProgramName    string                       // Program name from declaration (empty if script)
-	PackageFiles   map[uri.URI]*PackageFile     // Other files in the same package
-	PackageSymbols *SymbolTable                 // Merged symbol table from all package files
-	InferredParams map[string][]string          // function name -> inferred parameter types
+	URI              uri.URI
+	Content          string
+	Lines            []string // Cached split lines
+	Version          int32
+	ModelVersion     int32 // editor version represented by Tokens/AST/symbols
+	Incarnation      uint64
+	PositionEncoding string
+	WorkspaceRoot    string
+	Tokens           []ahoy.Token
+	AST              *ahoy.ASTNode
+	Errors           []ahoy.ParseError
+	SymbolTable      *SymbolTable
+	CHeaders         map[string]*ahoy.CHeaderInfo // namespace -> C header info
+	CHeaderGlobal    *ahoy.CHeaderInfo            // Global C header imports
+	ProgramName      string                       // Program name from declaration (empty if script)
+	PackageFiles     map[uri.URI]*PackageFile     // Other files in the same package
+	PackageSymbols   *SymbolTable                 // Merged symbol table from all package files
+	InferredParams   map[string][]string          // function name -> inferred parameter types
 
 	// funcSignatures caches the signature map inferExpressionType needs. It is
 	// rebuilt whenever AST changes, because walking the whole tree for every
@@ -38,13 +42,31 @@ type Document struct {
 	funcSignatures    map[string]*FunctionSignature
 	funcSignaturesAST *ahoy.ASTNode
 	funcSigMu         sync.Mutex
+
+	cIndexOnce     sync.Once
+	cFunctionNames map[string]bool
+	cSymbolNames   map[string]bool
+
+	semanticOnce     sync.Once
+	semanticAbs      []semanticToken
+	semanticEncoded  []uint32
+	semanticResultID string
+
+	memberOnce  sync.Once
+	memberIndex *memberResolver
+
+	blockOnce    sync.Once
+	blockMatches map[int]int
 }
 
 type PackageFile struct {
-	URI     uri.URI
-	Content string
-	AST     *ahoy.ASTNode
-	Symbols *SymbolTable
+	URI           uri.URI
+	Content       string
+	Lines         []string
+	AST           *ahoy.ASTNode
+	Symbols       *SymbolTable
+	CHeaders      map[string]*ahoy.CHeaderInfo
+	CHeaderGlobal *ahoy.CHeaderInfo
 	// IsImport distinguishes a package resolved through import from a
 	// same-directory sibling of the current program. Duplicate-definition
 	// checks apply within a package, not between a program and its imports.
@@ -52,15 +74,20 @@ type PackageFile struct {
 }
 
 type Server struct {
-	conn      jsonrpc2.Conn
-	documents map[uri.URI]*Document
-	mu        sync.RWMutex
+	conn            jsonrpc2.Conn
+	documents       map[uri.URI]*Document
+	mu              sync.RWMutex
+	nextIncarnation uint64
 
 	// Parsed imported files are reused between edits. Without this, every
 	// keystroke reparses the whole imported engine (tens of thousands of
 	// lines) just to rebuild the names already known from the previous edit.
 	contextMu    sync.Mutex
 	contextCache map[string]*contextFileData
+
+	cHeaderMu           sync.Mutex
+	cHeaderCache        map[string]*cHeaderCacheEntry
+	cHeaderExtractCache map[string]*cHeaderExtractEntry
 
 	// Editing responsiveness: full revalidation (reparse + package context
 	// + whole-program lint + every diagnostic walk) costs hundreds of ms on
@@ -73,62 +100,150 @@ type Server struct {
 	debounceTimers map[uri.URI]*time.Timer
 	pendingEdits   map[uri.URI]*pendingEdit
 	editGen        map[uri.URI]uint64
+
+	lifecycleMu         sync.Mutex
+	initialized         bool
+	shutdown            bool
+	positionEncoding    string
+	dynamicWatchedFiles bool
+	exitOnce            sync.Once
+	exitCh              chan int
+
+	dispatchOnce sync.Once
+	requestQueue chan dispatchTask
+	activeMu     sync.Mutex
+	active       map[string]context.CancelFunc
+
+	analysisOnce    sync.Once
+	analysisMu      sync.Mutex
+	analysisCond    *sync.Cond
+	analysisQueue   []uri.URI
+	analysisQueued  map[uri.URI]bool
+	analysisActive  map[uri.URI]context.CancelFunc
+	analysisFlights map[uri.URI]chan struct{}
+
+	syntaxOnce    sync.Once
+	syntaxMu      sync.Mutex
+	syntaxCond    *sync.Cond
+	syntaxQueue   []uri.URI
+	syntaxQueued  map[uri.URI]bool
+	syntaxPending map[uri.URI]syntaxTask
+	syntaxActive  map[uri.URI]context.CancelFunc
+
+	semanticMu      sync.Mutex
+	semanticHistory map[string]int
+
+	workspaceMu    sync.Mutex
+	workspaceRoots []string
+
+	programIndexMu    sync.Mutex
+	programIndexCache map[string]*programContextIndex
 }
 
 // didChangeDebounceDelay is the quiet period after the last edit before the
 // language server revalidates.
-const didChangeDebounceDelay = 600 * time.Millisecond
+const didChangeDebounceDelay = 150 * time.Millisecond
 
-// Large files (Bell's editor is ~750KB) get a longer quiet period.
+// Large files get a slightly longer semantic quiet period; syntax errors are
+// still published immediately by the quick pass.
 const (
-	largeFileDebounceDelay = 1200 * time.Millisecond
+	largeFileDebounceDelay = 300 * time.Millisecond
 	largeFileDebounceBytes = 200 * 1024
 )
 
 type pendingEdit struct {
-	content string
-	version int32
-	gen     uint64
+	content          string
+	version          int32
+	gen              uint64
+	incarnation      uint64
+	positionEncoding string
 }
 
 func NewServer(conn jsonrpc2.Conn) *Server {
 	return &Server{
-		conn:           conn,
-		documents:      make(map[uri.URI]*Document),
-		debounceTimers: make(map[uri.URI]*time.Timer),
-		pendingEdits:   make(map[uri.URI]*pendingEdit),
-		editGen:        make(map[uri.URI]uint64),
+		conn:             conn,
+		documents:        make(map[uri.URI]*Document),
+		debounceTimers:   make(map[uri.URI]*time.Timer),
+		pendingEdits:     make(map[uri.URI]*pendingEdit),
+		editGen:          make(map[uri.URI]uint64),
+		exitCh:           make(chan int, 1),
+		requestQueue:     make(chan dispatchTask, 64),
+		active:           make(map[string]context.CancelFunc),
+		positionEncoding: "utf-16",
+		semanticHistory:  make(map[string]int),
 	}
 }
 
 func (s *Server) Handle(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) error {
-	// Wrap all handlers with panic recovery to prevent server crashes
+	// Reply exactly once even when a handler panics after sending its result.
+	// ReplyHandler deliberately panics on a missing/double reply, so recovery
+	// must not call the replier unconditionally.
+	replied := false
+	originalReply := reply
+	reply = func(ctx context.Context, result interface{}, err error) error {
+		if replied {
+			return nil
+		}
+		replied = true
+		return originalReply(ctx, result, err)
+	}
 	defer func() {
 		if r := recover(); r != nil {
-			// Log the panic but return successful empty response to prevent server shutdown
-			debugLog.Printf("PANIC in handler %s: %v", req.Method(), r)
-			// Return empty result with nil error to keep server alive
-			reply(ctx, nil, nil)
+			debugf("PANIC in handler %s: %v", req.Method(), r)
+			if !replied {
+				_ = reply(ctx, nil, jsonrpc2.Errorf(-32603, "internal error: %v", r))
+			}
 		}
 	}()
 
-	debugLog.Printf("Handling request: %s", req.Method())
+	if debugEnabled {
+		debugf("Handling request: %s", req.Method())
+	}
 
 	switch req.Method() {
 	case protocol.MethodInitialize:
 		return s.handleInitialize(ctx, reply, req)
 	case protocol.MethodInitialized:
-		return reply(ctx, nil, nil)
+		s.lifecycleMu.Lock()
+		s.initialized = true
+		s.lifecycleMu.Unlock()
+		if err := reply(ctx, nil, nil); err != nil {
+			return err
+		}
+		if s.dynamicWatchedFiles && s.conn != nil {
+			go s.registerWatchedFiles()
+		}
+		return nil
 	case protocol.MethodShutdown:
+		s.lifecycleMu.Lock()
+		s.shutdown = true
+		s.lifecycleMu.Unlock()
 		return reply(ctx, nil, nil)
 	case protocol.MethodExit:
+		if err := reply(ctx, nil, nil); err != nil {
+			return err
+		}
+		s.lifecycleMu.Lock()
+		clean := s.shutdown
+		s.lifecycleMu.Unlock()
+		code := 0
+		if !clean {
+			code = 1
+		}
+		s.exitOnce.Do(func() { s.exitCh <- code })
 		return nil
 	case protocol.MethodTextDocumentDidOpen:
 		return s.handleDidOpen(ctx, reply, req)
 	case protocol.MethodTextDocumentDidChange:
 		return s.handleDidChange(ctx, reply, req)
 	case protocol.MethodTextDocumentDidSave:
-		return reply(ctx, nil, nil)
+		return s.handleDidSave(ctx, reply, req)
+	case protocol.MethodWorkspaceDidChangeWatchedFiles:
+		return s.handleDidChangeWatchedFiles(ctx, reply, req)
+	case protocol.MethodWorkspaceDidChangeConfiguration:
+		return s.handleDidChangeConfiguration(ctx, reply, req)
+	case protocol.MethodWorkspaceDidChangeWorkspaceFolders:
+		return s.handleDidChangeWorkspaceFolders(ctx, reply, req)
 	case protocol.MethodTextDocumentDidClose:
 		return s.handleDidClose(ctx, reply, req)
 	case protocol.MethodTextDocumentCompletion:
@@ -137,6 +252,22 @@ func (s *Server) Handle(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc
 		return s.handleDefinition(ctx, reply, req)
 	case protocol.MethodTextDocumentHover:
 		return s.handleHover(ctx, reply, req)
+	case protocol.MethodTextDocumentSignatureHelp:
+		return s.handleSignatureHelp(ctx, reply, req)
+	case protocol.MethodTextDocumentFoldingRange:
+		return s.handleFoldingRange(ctx, reply, req)
+	case protocol.MethodTextDocumentDocumentHighlight:
+		return s.handleDocumentHighlight(ctx, reply, req)
+	case "textDocument/selectionRange":
+		return s.handleSelectionRange(ctx, reply, req)
+	case protocol.MethodWorkspaceSymbol:
+		return s.handleWorkspaceSymbol(ctx, reply, req)
+	case protocol.MethodTextDocumentPrepareCallHierarchy:
+		return s.handlePrepareCallHierarchy(ctx, reply, req)
+	case protocol.MethodCallHierarchyIncomingCalls:
+		return s.handleCallHierarchyIncoming(ctx, reply, req)
+	case protocol.MethodCallHierarchyOutgoingCalls:
+		return s.handleCallHierarchyOutgoing(ctx, reply, req)
 	case protocol.MethodTextDocumentDocumentSymbol:
 		return s.handleDocumentSymbol(ctx, reply, req)
 	case protocol.MethodTextDocumentCodeAction:
@@ -155,6 +286,12 @@ func (s *Server) Handle(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc
 		return s.handleFormatting(ctx, reply, req)
 	case "textDocument/inlayHint":
 		return s.handleInlayHint(ctx, reply, req)
+	case "textDocument/semanticTokens/full":
+		return s.handleSemanticTokensFull(ctx, reply, req)
+	case "textDocument/semanticTokens/range":
+		return s.handleSemanticTokensRange(ctx, reply, req)
+	case "textDocument/semanticTokens/delta":
+		return s.handleSemanticTokensDelta(ctx, reply, req)
 	default:
 		return reply(ctx, nil, jsonrpc2.ErrMethodNotFound)
 	}
@@ -163,25 +300,69 @@ func (s *Server) Handle(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc
 func (s *Server) handleInitialize(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) error {
 	var params protocol.InitializeParams
 	if err := json.Unmarshal(req.Params(), &params); err != nil {
-		debugLog.Printf("Failed to unmarshal params in server.go: %v", err)
+		debugf("Failed to unmarshal params in server.go: %v", err)
 		return reply(ctx, nil, nil)
 	}
+
+	var rawCapabilities struct {
+		Capabilities struct {
+			General struct {
+				PositionEncodings []string `json:"positionEncodings"`
+			} `json:"general"`
+			Workspace struct {
+				DidChangeWatchedFiles struct {
+					DynamicRegistration bool `json:"dynamicRegistration"`
+				} `json:"didChangeWatchedFiles"`
+			} `json:"workspace"`
+		} `json:"capabilities"`
+	}
+	_ = json.Unmarshal(req.Params(), &rawCapabilities)
+	s.dynamicWatchedFiles = rawCapabilities.Capabilities.Workspace.DidChangeWatchedFiles.DynamicRegistration
+	s.positionEncoding = "utf-16"
+	for _, encoding := range rawCapabilities.Capabilities.General.PositionEncodings {
+		if encoding == "utf-8" {
+			s.positionEncoding = "utf-8"
+			break
+		}
+	}
+
+	s.workspaceMu.Lock()
+	s.workspaceRoots = s.workspaceRoots[:0]
+	if params.RootURI != "" {
+		s.addWorkspaceRoot(string(params.RootURI))
+	}
+	for _, folder := range params.WorkspaceFolders {
+		s.addWorkspaceRoot(string(folder.URI))
+	}
+	s.workspaceMu.Unlock()
 
 	result := protocol.InitializeResult{
 		Capabilities: protocol.ServerCapabilities{
 			TextDocumentSync: protocol.TextDocumentSyncOptions{
 				OpenClose: true,
-				Change:    protocol.TextDocumentSyncKindFull,
+				Change:    protocol.TextDocumentSyncKindIncremental,
+				Save:      &protocol.SaveOptions{IncludeText: true},
 			},
 			CompletionProvider: &protocol.CompletionOptions{
 				TriggerCharacters: []string{".", ":"},
 			},
-			DefinitionProvider:     true,
-			TypeDefinitionProvider: true,
-			DeclarationProvider:    true,
-			HoverProvider:          true,
-			DocumentSymbolProvider: true,
-			ReferencesProvider:     true,
+			SignatureHelpProvider: &protocol.SignatureHelpOptions{
+				TriggerCharacters: []string{"(", "|"},
+			},
+			DefinitionProvider:        true,
+			TypeDefinitionProvider:    true,
+			DeclarationProvider:       true,
+			HoverProvider:             true,
+			DocumentSymbolProvider:    true,
+			DocumentHighlightProvider: true,
+			FoldingRangeProvider:      true,
+			SelectionRangeProvider:    true,
+			WorkspaceSymbolProvider:   &protocol.WorkspaceSymbolOptions{},
+			CallHierarchyProvider:     true,
+			ReferencesProvider:        true,
+			Workspace: &protocol.ServerCapabilitiesWorkspace{
+				WorkspaceFolders: &protocol.ServerCapabilitiesWorkspaceFolders{Supported: true, ChangeNotifications: true},
+			},
 			RenameProvider: protocol.RenameOptions{
 				PrepareProvider: true,
 			},
@@ -195,7 +376,7 @@ func (s *Server) handleInitialize(ctx context.Context, reply jsonrpc2.Replier, r
 		},
 		ServerInfo: &protocol.ServerInfo{
 			Name:    "ahoy-lsp",
-			Version: "0.1.0",
+			Version: "0.3.0",
 		},
 	}
 
@@ -212,174 +393,18 @@ func (s *Server) handleInitialize(ctx context.Context, reply jsonrpc2.Replier, r
 	}
 
 	if capabilities, ok := resultMap["capabilities"].(map[string]interface{}); ok {
-		capabilities["inlayHintProvider"] = true
+		capabilities["positionEncoding"] = s.positionEncoding
+		capabilities["inlayHintProvider"] = map[string]interface{}{"resolveProvider": false}
+		capabilities["semanticTokensProvider"] = semanticTokensProviderCapability()
 	}
 
 	return reply(ctx, resultMap, nil)
 }
 
-func (s *Server) handleDidOpen(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) error {
-	var params protocol.DidOpenTextDocumentParams
-	if err := json.Unmarshal(req.Params(), &params); err != nil {
-		debugLog.Printf("Failed to unmarshal params in server.go: %v", err)
-		return reply(ctx, nil, nil)
-	}
-
-	debugLog.Printf("DidOpen: %s (size: %d bytes)", params.TextDocument.URI, len(params.TextDocument.Text))
-
-	// Only Ahoy sources are parsed here. Zed routes .ahoy files to this
-	// server, but a misassociated buffer (e.g. a C header opened with the
-	// Ahoy language) would otherwise produce nonsense "Unexpected token"
-	// diagnostics from the Ahoy parser. Unsaved buffers (no file extension)
-	// still pass through.
-	if lang := string(params.TextDocument.LanguageID); lang != "" && lang != "ahoy" {
-		debugLog.Printf("DidOpen: ignoring non-ahoy languageId %q", lang)
-		return reply(ctx, nil, nil)
-	}
-	if uri := string(params.TextDocument.URI); strings.Contains(uri, ".") {
-		lower := strings.ToLower(uri)
-		if strings.HasSuffix(lower, ".h") || strings.HasSuffix(lower, ".c") ||
-			strings.HasSuffix(lower, ".hpp") || strings.HasSuffix(lower, ".cpp") ||
-			strings.HasSuffix(lower, ".cc") || strings.HasSuffix(lower, ".cxx") {
-			debugLog.Printf("DidOpen: ignoring C/C++ file %s", uri)
-			return reply(ctx, nil, nil)
-		}
-	}
-
-	// Safety check: prevent opening extremely large files
-	if len(params.TextDocument.Text) > maxDocumentBytes {
-		debugLog.Printf("File too large, skipping parsing: %d bytes", len(params.TextDocument.Text))
-		return reply(ctx, nil, fmt.Errorf("file too large"))
-	}
-
-	doc := &Document{
-		URI:     params.TextDocument.URI,
-		Content: params.TextDocument.Text,
-		Lines:   strings.Split(params.TextDocument.Text, "\n"),
-		Version: params.TextDocument.Version,
-	}
-
-	// Parse the document - handle panics gracefully with timeout
-	parseSuccess := false
-	parseDone := make(chan bool, 1)
-
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				// Parser panicked - create error diagnostic
-				debugLog.Printf("Parser panic: %v", r)
-				doc.Errors = []ahoy.ParseError{
-					{
-						Line:    1,
-						Column:  1,
-						Message: fmt.Sprintf("Parser error: %v", r),
-					},
-				}
-				doc.AST = nil
-				doc.Tokens = nil
-			}
-			parseDone <- true
-		}()
-
-		doc.Tokens = ahoy.Tokenize(doc.Content)
-		debugLog.Printf("Tokenized: %d tokens", len(doc.Tokens))
-		// Convert URI to file path for relative import resolution
-		filePath := string(doc.URI)
-		if strings.HasPrefix(filePath, "file://") {
-			filePath = strings.TrimPrefix(filePath, "file://")
-		}
-		doc.AST, doc.Errors = ahoy.ParseSyntaxWithPath(doc.Tokens, filePath)
-		debugLog.Printf("Parsed (syntax): %d errors", len(doc.Errors))
-		parseSuccess = true
-	}()
-
-	// Wait for parsing with timeout (5 seconds safety)
-	select {
-	case <-parseDone:
-		if !parseSuccess {
-			debugLog.Printf("Parsing failed")
-		} else {
-			debugLog.Printf("Parsing completed successfully")
-		}
-	case <-time.After(requestTimeout):
-		debugLog.Printf("Parser timeout after 5 seconds!")
-		doc.Errors = []ahoy.ParseError{
-			{
-				Line:    1,
-				Column:  1,
-				Message: "Parser timeout - file may be too complex",
-			},
-		}
-		doc.AST = nil
-		doc.Tokens = nil
-	}
-
-	// Build symbol table - only if AST exists
-	if doc.AST != nil {
-		// Infer parameter types FIRST (before symbol table)
-		debugLog.Printf("Inferring parameter types...")
-		doc.InferredParams = inferParameterTypes(doc.AST, doc)
-		debugLog.Printf("Parameter types inferred for %d functions", len(doc.InferredParams))
-
-		// Infer return types for functions with 'infer' keyword SECOND (before symbol table)
-		debugLog.Printf("Resolving infer return types...")
-		inferredReturnTypes := resolveAllInferReturnTypes(doc.AST, doc)
-		debugLog.Printf("Return types resolved for %d functions", len(inferredReturnTypes))
-
-		debugLog.Printf("Building symbol table...")
-		doc.SymbolTable = BuildSymbolTableWithFile(doc.AST, string(doc.URI), doc.InferredParams)
-		doc.SymbolTable.Doc = doc                             // Set document reference
-		doc.SymbolTable.InferredReturns = inferredReturnTypes // Store resolved return types
-		debugLog.Printf("Symbol table built")
-
-		// Extract C header imports
-		debugLog.Printf("Extracting C header imports...")
-		doc.CHeaders, doc.CHeaderGlobal = extractCHeaderInfoWithURI(doc.AST, doc.URI)
-		debugLog.Printf("C headers extracted: %d namespaced, global has %d functions, %d enums, %d defines",
-			len(doc.CHeaders), len(doc.CHeaderGlobal.Functions), len(doc.CHeaderGlobal.Enums), len(doc.CHeaderGlobal.Defines))
-
-		// Debug: List enum names
-		if len(doc.CHeaderGlobal.Enums) > 0 {
-			debugLog.Printf("Global C enums loaded:")
-			for enumName, enum := range doc.CHeaderGlobal.Enums {
-				debugLog.Printf("  - %s (%d values)", enumName, len(enum.Values))
-			}
-		}
-	} else {
-		doc.SymbolTable = NewSymbolTable()
-		doc.CHeaders = make(map[string]*ahoy.CHeaderInfo)
-		doc.CHeaderGlobal = &ahoy.CHeaderInfo{
-			Functions: make(map[string]*ahoy.CFunction),
-			Enums:     make(map[string]*ahoy.CEnum),
-			Defines:   make(map[string]*ahoy.CDefine),
-			Structs:   make(map[string]*ahoy.CStruct),
-			Typedefs:  make(map[string]*ahoy.CTypedef),
-		}
-	}
-
-	// Extract program name and load package files
-	if doc.AST != nil {
-		doc.ProgramName = extractProgramName(doc.AST)
-		debugLog.Printf("Program name: %q, loading program context...", doc.ProgramName)
-		s.loadPackageFiles(doc)
-		s.revalidateWithProgramNames(doc)
-	}
-
-	s.mu.Lock()
-	s.documents[doc.URI] = doc
-	s.mu.Unlock()
-
-	// Send diagnostics
-	s.publishDiagnostics(ctx, doc)
-
-	debugLog.Printf("DidOpen complete")
-	return reply(ctx, nil, nil)
-}
-
 func (s *Server) handleDidClose(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) error {
 	var params protocol.DidCloseTextDocumentParams
 	if err := json.Unmarshal(req.Params(), &params); err != nil {
-		debugLog.Printf("Failed to unmarshal params in server.go: %v", err)
+		debugf("Failed to unmarshal params in server.go: %v", err)
 		return reply(ctx, nil, nil)
 	}
 
@@ -391,27 +416,12 @@ func (s *Server) handleDidClose(ctx context.Context, reply jsonrpc2.Replier, req
 	}
 	delete(s.pendingEdits, params.TextDocument.URI)
 	s.debounceMu.Unlock()
+	s.cancelAnalysis(params.TextDocument.URI)
+	s.cancelSyntaxPass(params.TextDocument.URI)
 
 	s.mu.Lock()
-	// Clear document data before removing to help GC
-	if doc := s.documents[params.TextDocument.URI]; doc != nil {
-		debugLog.Printf("Closing document, cleaning up: %s", params.TextDocument.URI)
-		if doc.SymbolTable != nil {
-			doc.SymbolTable.Clear()
-			doc.SymbolTable = nil
-		}
-		if doc.Tokens != nil {
-			doc.Tokens = nil
-		}
-		if doc.AST != nil {
-			doc.AST = nil
-		}
-		if doc.Errors != nil {
-			doc.Errors = nil
-		}
-		doc.Content = ""
-		doc.Lines = nil
-	}
+	// Published documents are immutable snapshots. Removing the map entry is
+	// enough; mutating the old snapshot here would race in-flight requests.
 	delete(s.documents, params.TextDocument.URI)
 	s.mu.Unlock()
 
@@ -436,8 +446,22 @@ func extractCHeaderInfo(ast *ahoy.ASTNode) (map[string]*ahoy.CHeaderInfo, *ahoy.
 }
 
 // extractCHeaderInfoWithURI walks the AST and extracts C header import information
-// with path resolution relative to the document URI
+// with path resolution relative to the document URI. Server-backed callers use
+// the cached method below.
 func extractCHeaderInfoWithURI(ast *ahoy.ASTNode, docURI uri.URI) (map[string]*ahoy.CHeaderInfo, *ahoy.CHeaderInfo) {
+	return extractCHeaderInfoWithLoader(ast, docURI, ahoy.ParseCHeader)
+}
+
+func (s *Server) extractCHeaderInfoWithURI(ast *ahoy.ASTNode, docURI uri.URI) (map[string]*ahoy.CHeaderInfo, *ahoy.CHeaderInfo) {
+	if headers, global, ok := s.cachedCHeaderExtraction(ast, docURI); ok {
+		return headers, global
+	}
+	headers, global := extractCHeaderInfoWithLoader(ast, docURI, s.loadCHeader)
+	s.rememberCHeaderExtraction(ast, docURI, headers, global)
+	return headers, global
+}
+
+func extractCHeaderInfoWithLoader(ast *ahoy.ASTNode, docURI uri.URI, load func(string) (*ahoy.CHeaderInfo, error)) (map[string]*ahoy.CHeaderInfo, *ahoy.CHeaderInfo) {
 	cHeaders := make(map[string]*ahoy.CHeaderInfo)
 	cHeaderGlobal := &ahoy.CHeaderInfo{
 		Functions: make(map[string]*ahoy.CFunction),
@@ -480,16 +504,16 @@ func extractCHeaderInfoWithURI(ast *ahoy.ASTNode, docURI uri.URI) (map[string]*a
 			}
 
 			// Parse the C header
-			headerInfo, err := ahoy.ParseCHeader(resolvedPath)
+			headerInfo, err := load(resolvedPath)
 			if err != nil {
-				debugLog.Printf("Failed to parse C header %s (resolved: %s): %v", path, resolvedPath, err)
+				debugf("Failed to parse C header %s (resolved: %s): %v", path, resolvedPath, err)
 				continue
 			}
 
 			if namespace != "" {
 				// Store with namespace
 				cHeaders[namespace] = headerInfo
-				debugLog.Printf("Loaded C header %s with namespace '%s': %d functions, %d enums, %d structs",
+				debugf("Loaded C header %s with namespace '%s': %d functions, %d enums, %d structs",
 					resolvedPath, namespace, len(headerInfo.Functions), len(headerInfo.Enums), len(headerInfo.Structs))
 			} else {
 				// Merge into global
@@ -516,7 +540,7 @@ func extractCHeaderInfoWithURI(ast *ahoy.ASTNode, docURI uri.URI) (map[string]*a
 						cHeaderGlobal.FuncPtrTypedefs[name] = td
 					}
 				}
-				debugLog.Printf("Loaded C header %s globally: %d functions, %d enums, %d structs",
+				debugf("Loaded C header %s globally: %d functions, %d enums, %d structs",
 					resolvedPath, len(headerInfo.Functions), len(headerInfo.Enums), len(headerInfo.Structs))
 			}
 		}
@@ -551,23 +575,27 @@ func extractProgramName(ast *ahoy.ASTNode) string {
 // those files; passing their declared names to ParseLintWithPathInProgram is the
 // same thing the compiler's -lint does for a whole program.
 func (s *Server) revalidateWithProgramNames(doc *Document) {
+	s.revalidateWithProgramNamesContext(context.Background(), doc)
+}
+
+func (s *Server) revalidateWithProgramNamesContext(ctx context.Context, doc *Document) {
 	if doc == nil || doc.AST == nil || len(doc.Tokens) == 0 {
 		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	filePath := strings.TrimPrefix(string(doc.URI), "file://")
 
 	// A single-file program (or a script) has no external names to add.
 	if len(doc.PackageFiles) == 0 {
-		doc.AST, doc.Errors = ahoy.ParseLintWithPath(doc.Tokens, filePath)
+		doc.AST, doc.Errors = ahoy.ParseLintWithPathContext(ctx, doc.Tokens, filePath)
 		return
 	}
 
 	names := ahoy.DeclaredNames(doc.AST)
-	methodASTs := []*ahoy.ASTNode{}
-	if doc.AST != nil {
-		methodASTs = append(methodASTs, doc.AST)
-	}
+	methodASTs := []*ahoy.ASTNode{doc.AST}
 	for _, pkgFile := range doc.PackageFiles {
 		if pkgFile.AST != nil {
 			names = append(names, ahoy.DeclaredNames(pkgFile.AST)...)
@@ -577,7 +605,7 @@ func (s *Server) revalidateWithProgramNames(doc *Document) {
 
 	programStructs := ahoy.CollectStructs(methodASTs...)
 	programEnums := ahoy.CollectEnums(methodASTs...)
-	doc.AST, doc.Errors = ahoy.ParseLintWithPathInProgramTypes(doc.Tokens, filePath, names, ahoy.CollectMethods(methodASTs...), programStructs, programEnums)
+	doc.AST, doc.Errors = ahoy.ParseLintWithPathInProgramTypesContext(ctx, doc.Tokens, filePath, names, ahoy.CollectMethods(methodASTs...), programStructs, programEnums)
 }
 
 // mergeSymbolTable merges symbols from src into dst. Child scopes are cloned as
@@ -599,15 +627,15 @@ func mergeSymbolTable(dst *Scope, src *Scope) {
 			// If both are functions and from different files/lines, this is a duplicate
 			if symbol.Kind == SymbolKindFunction && existingSymbol.Kind == SymbolKindFunction {
 				if symbol.File != existingSymbol.File || symbol.Line != existingSymbol.Line {
-					debugLog.Printf("[MergeSymbols] Duplicate function %s found: existing=%s:%d, new=%s:%d",
+					debugf("[MergeSymbols] Duplicate function %s found: existing=%s:%d, new=%s:%d",
 						name, existingSymbol.File, existingSymbol.Line, symbol.File, symbol.Line)
 					// Keep the existing one (from current file), but we've logged the duplicate
 				}
 			}
-			debugLog.Printf("[MergeSymbols] Skipped duplicate symbol %s (already exists)", name)
+			debugf("[MergeSymbols] Skipped duplicate symbol %s (already exists)", name)
 		} else {
 			dst.Symbols[name] = symbol
-			debugLog.Printf("[MergeSymbols] Added symbol %s (kind=%d, file=%s, line=%d)", name, symbol.Kind, symbol.File, symbol.Line)
+			debugf("[MergeSymbols] Added symbol %s (kind=%d, file=%s, line=%d)", name, symbol.Kind, symbol.File, symbol.Line)
 		}
 	}
 
@@ -626,4 +654,11 @@ func mergeSymbolTable(dst *Scope, src *Scope) {
 		dst.Children = append(dst.Children, child)
 		mergeSymbolTable(child, srcChild)
 	}
+	dst.childrenIndex = append([]*Scope(nil), dst.Children...)
+	sort.SliceStable(dst.childrenIndex, func(i, j int) bool {
+		if dst.childrenIndex[i].StartLine != dst.childrenIndex[j].StartLine {
+			return dst.childrenIndex[i].StartLine < dst.childrenIndex[j].StartLine
+		}
+		return dst.childrenIndex[i].EndLine < dst.childrenIndex[j].EndLine
+	})
 }

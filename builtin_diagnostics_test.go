@@ -15,7 +15,7 @@ func TestStdlibBuilderCallsAreNotFlagged(t *testing.T) {
 	path := filepath.Join(dir, "main.ahoy")
 	src := `program p
 
-@ main || void:
+@ main || void do
 	sb: sb_new()
 	sb_add(sb, "hello")
 	sb_add_int(sb, 42)

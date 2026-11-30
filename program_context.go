@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -25,12 +26,27 @@ type contextSource struct {
 // contextFileData is a parsed imported file, cached by path and validated by
 // modification time and size. ASTs and symbol tables are immutable after
 // construction, so sharing them across edits and documents is safe.
+const (
+	maxCachedContextFiles    = 512
+	maxProgramContextIndexes = 32
+)
+
+type programContextIndex struct {
+	files   map[uri.URI]*ahoy.ASTNode
+	names   []string
+	methods map[string]map[string]*ahoy.MethodEntry
+	structs map[string]*ahoy.StructDefinition
+	enums   map[string]*ahoy.EnumDefinition
+}
+
 type contextFileData struct {
-	modTime time.Time
-	size    int64
-	content string
-	ast     *ahoy.ASTNode
-	symbols *SymbolTable
+	modTime       time.Time
+	size          int64
+	content       string
+	ast           *ahoy.ASTNode
+	symbols       *SymbolTable
+	cHeaders      map[string]*ahoy.CHeaderInfo
+	cHeaderGlobal *ahoy.CHeaderInfo
 }
 
 // documentPath returns the absolute, cleaned filesystem path for a document
@@ -89,6 +105,15 @@ func (s *Server) loadContextFile(path string) (*contextFileData, error) {
 		return nil, err
 	}
 
+	// Unsaved editor buffers take precedence over disk for package context.
+	fileURI := uri.URI("file://" + path)
+	s.mu.RLock()
+	overlay := s.documents[fileURI]
+	s.mu.RUnlock()
+	if overlay != nil && overlay.ModelVersion == overlay.Version && overlay.AST != nil && overlay.SymbolTable != nil {
+		return &contextFileData{modTime: before.ModTime(), size: int64(len(overlay.Content)), content: overlay.Content, ast: overlay.AST, symbols: overlay.SymbolTable, cHeaders: overlay.CHeaders, cHeaderGlobal: overlay.CHeaderGlobal}, nil
+	}
+
 	s.contextMu.Lock()
 	if s.contextCache != nil {
 		if cached, ok := s.contextCache[path]; ok &&
@@ -107,18 +132,27 @@ func (s *Server) loadContextFile(path string) (*contextFileData, error) {
 	if statErr != nil {
 		after = before
 	}
-	fileURI := uri.URI("file://" + path)
+	fileURI = uri.URI("file://" + path)
+	headers, globalHeaders := s.extractCHeaderInfoWithURI(ast, fileURI)
 	data := &contextFileData{
-		modTime: after.ModTime(),
-		size:    after.Size(),
-		content: content,
-		ast:     ast,
-		symbols: BuildSymbolTableWithFile(ast, string(fileURI)),
+		modTime:       after.ModTime(),
+		size:          after.Size(),
+		content:       content,
+		ast:           ast,
+		symbols:       BuildSymbolTableWithFile(ast, string(fileURI)),
+		cHeaders:      headers,
+		cHeaderGlobal: globalHeaders,
 	}
 
 	s.contextMu.Lock()
 	if s.contextCache == nil {
 		s.contextCache = make(map[string]*contextFileData)
+	}
+	if len(s.contextCache) >= maxCachedContextFiles {
+		for key := range s.contextCache {
+			delete(s.contextCache, key)
+			break
+		}
 	}
 	s.contextCache[path] = data
 	s.contextMu.Unlock()
@@ -167,11 +201,14 @@ func (s *Server) addContextFile(doc *Document, path string, data *contextFileDat
 
 	fileURI := uri.URI("file://" + path)
 	pkgFile := &PackageFile{
-		URI:      fileURI,
-		Content:  data.content,
-		AST:      data.ast,
-		Symbols:  data.symbols,
-		IsImport: isImport,
+		URI:           fileURI,
+		Content:       data.content,
+		Lines:         strings.Split(data.content, "\n"),
+		AST:           data.ast,
+		Symbols:       data.symbols,
+		CHeaders:      data.cHeaders,
+		CHeaderGlobal: data.cHeaderGlobal,
+		IsImport:      isImport,
 	}
 	doc.PackageFiles[fileURI] = pkgFile
 	*queue = append(*queue, contextSource{path: path, ast: data.ast})
@@ -184,7 +221,7 @@ func (s *Server) addContextFile(doc *Document, path string, data *contextFileDat
 func (s *Server) loadImportedProgramFile(doc *Document, path string, loaded map[string]bool, queue *[]contextSource) {
 	data, err := s.loadContextFile(path)
 	if err != nil {
-		debugLog.Printf("Skipping imported file %s: %v", path, err)
+		debugf("Skipping imported file %s: %v", path, err)
 		return
 	}
 
@@ -222,7 +259,7 @@ func (s *Server) loadImportedProgramFile(doc *Document, path string, loaded map[
 func (s *Server) loadImportedDirectory(doc *Document, dir string, loaded map[string]bool, queue *[]contextSource) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		debugLog.Printf("Error reading imported directory %s: %v", dir, err)
+		debugf("Error reading imported directory %s: %v", dir, err)
 		return
 	}
 
@@ -280,109 +317,217 @@ func (s *Server) loadPackageFiles(doc *Document) {
 	if doc == nil {
 		return
 	}
+	s.discoverPackageFiles(doc, ahoy.ProgramReferencesFromAST(doc.AST).Imports)
+	s.mergePackageSymbols(doc)
+}
 
-	// Clear the previous context before any early return. Otherwise a file
-	// that just acquired a syntax error could keep the symbol table from its
-	// last good parse and report diagnostics against a stale program.
-	doc.PackageFiles = make(map[uri.URI]*PackageFile)
-	doc.PackageSymbols = nil
-	if doc.AST == nil {
+// discoverPackageFiles resolves siblings and imports without merging symbol
+// tables. The LSP can therefore discover context from a token-level import
+// scan, perform one lint parse, and only then build/merge its semantic model.
+func (s *Server) discoverPackageFiles(doc *Document, initialImports []ahoy.ProgramReference) {
+	if doc == nil {
 		return
 	}
-
+	doc.PackageFiles = make(map[uri.URI]*PackageFile)
+	doc.PackageSymbols = nil
 	filePath, err := documentPath(doc)
 	if err != nil {
-		debugLog.Printf("Cannot resolve document path: %v", err)
 		return
 	}
 
 	loaded := map[string]bool{filePath: true}
-	queue := []contextSource{{path: filePath, ast: doc.AST}}
-
-	// Same-directory files that declare the same program are part of this
-	// package. They are not imports, so duplicate-definition checks still
-	// apply to them.
+	queue := []contextSource{}
 	if doc.ProgramName != "" {
 		dir := filepath.Dir(filePath)
-		entries, err := os.ReadDir(dir)
-		if err == nil {
-			for _, entry := range entries {
-				if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".ahoy") {
-					continue
-				}
-				siblingPath := filepath.Clean(filepath.Join(dir, entry.Name()))
-				if siblingPath == filePath || loaded[siblingPath] {
-					continue
-				}
-				data, err := s.loadContextFile(siblingPath)
-				if err != nil || extractProgramName(data.ast) != doc.ProgramName {
-					continue
-				}
-				s.addContextFile(doc, siblingPath, data, false, loaded, &queue)
-				debugLog.Printf("Loaded package file: %s", entry.Name())
+		entries, _ := os.ReadDir(dir)
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".ahoy") {
+				continue
 			}
+			siblingPath := filepath.Clean(filepath.Join(dir, entry.Name()))
+			if siblingPath == filePath || loaded[siblingPath] {
+				continue
+			}
+			data, err := s.loadContextFile(siblingPath)
+			if err != nil || extractProgramName(data.ast) != doc.ProgramName {
+				continue
+			}
+			s.addContextFile(doc, siblingPath, data, false, loaded, &queue)
 		}
 	}
 
-	// Walk imports from the document and every loaded file. Newly loaded
-	// files append themselves to the queue, so nested imports resolve too.
+	s.loadImportReferences(doc, filePath, initialImports, filePath, loaded, &queue)
 	for len(queue) > 0 {
 		source := queue[0]
 		queue = queue[1:]
 		if source.ast == nil {
 			continue
 		}
-		for _, child := range source.ast.Children {
-			if child.Type != ahoy.NODE_IMPORT_STATEMENT {
-				continue
+		refs := ahoy.ProgramReferencesFromAST(source.ast).Imports
+		s.loadImportReferences(doc, source.path, refs, filePath, loaded, &queue)
+	}
+}
+
+func (s *Server) loadImportReferences(doc *Document, importingFile string, refs []ahoy.ProgramReference, programFile string, loaded map[string]bool, queue *[]contextSource) {
+	for _, ref := range refs {
+		resolved, ok := resolveContextImport(ref.Path, importingFile, programFile)
+		if !ok {
+			continue
+		}
+		info, err := os.Stat(resolved)
+		if err != nil {
+			continue
+		}
+		if info.IsDir() {
+			s.loadImportedDirectory(doc, resolved, loaded, queue)
+		} else if strings.HasSuffix(resolved, ".ahoy") {
+			s.loadImportedProgramFile(doc, resolved, loaded, queue)
+		}
+	}
+}
+
+func (s *Server) programContextFor(doc *Document) *programContextIndex {
+	uris := make([]string, 0, len(doc.PackageFiles))
+	for pkgURI := range doc.PackageFiles {
+		uris = append(uris, string(pkgURI))
+	}
+	sort.Strings(uris)
+	cacheKey := strings.Join(uris, "\x00")
+	if doc.ProgramName != "" {
+		if path, err := documentPath(doc); err == nil {
+			// Every file in one program discovers the same sibling/import
+			// graph, differing only by which file is the current one. Share a
+			// single generation slot per program instead of retaining one large
+			// index per open file.
+			cacheKey = "program|" + doc.ProgramName + "|" + filepath.Dir(path)
+		}
+	}
+	files := make(map[uri.URI]*ahoy.ASTNode, len(uris))
+	asts := make([]*ahoy.ASTNode, 0, len(uris))
+	for _, pkgURI := range uris {
+		pf := doc.PackageFiles[uri.URI(pkgURI)]
+		if pf == nil || pf.AST == nil {
+			continue
+		}
+		files[uri.URI(pkgURI)] = pf.AST
+		asts = append(asts, pf.AST)
+	}
+
+	s.programIndexMu.Lock()
+	cached := s.programIndexCache[cacheKey]
+	s.programIndexMu.Unlock()
+	if cached != nil && len(cached.files) == len(files) {
+		same := true
+		for pkgURI, ast := range files {
+			if cached.files[pkgURI] != ast {
+				same = false
+				break
 			}
-			importPath := child.Value
-			resolved, ok := resolveContextImport(importPath, source.path, filePath)
-			if !ok {
-				continue
-			}
-			info, err := os.Stat(resolved)
-			if err != nil {
-				continue
-			}
-			if info.IsDir() {
-				s.loadImportedDirectory(doc, resolved, loaded, &queue)
-			} else if strings.HasSuffix(resolved, ".ahoy") {
-				s.loadImportedProgramFile(doc, resolved, loaded, &queue)
-			}
+		}
+		if same {
+			return cached
 		}
 	}
 
+	index := &programContextIndex{
+		files:   files,
+		methods: ahoy.CollectMethods(asts...),
+		structs: ahoy.CollectStructs(asts...),
+		enums:   ahoy.CollectEnums(asts...),
+	}
+	for _, ast := range asts {
+		index.names = append(index.names, ahoy.DeclaredNames(ast)...)
+	}
+	s.programIndexMu.Lock()
+	if s.programIndexCache == nil {
+		s.programIndexCache = make(map[string]*programContextIndex)
+	}
+	if len(s.programIndexCache) >= maxProgramContextIndexes {
+		for existing := range s.programIndexCache {
+			if existing != cacheKey {
+				delete(s.programIndexCache, existing)
+				break
+			}
+		}
+	}
+	// Replace the previous generation for this package set. Keying by AST
+	// pointer retained every edited engine graph until the cache filled.
+	s.programIndexCache[cacheKey] = index
+	s.programIndexMu.Unlock()
+	return index
+}
+
+func (s *Server) mergePackageSymbols(doc *Document) {
+	if doc == nil {
+		return
+	}
 	if len(doc.PackageFiles) == 0 {
 		doc.PackageSymbols = nil
 		return
 	}
 
-	// Merge the document's own symbols first so its definitions win over an
-	// imported package that happens to declare the same name.
 	doc.PackageSymbols = NewSymbolTable()
 	if doc.SymbolTable != nil {
-		mergeSymbolTable(doc.PackageSymbols.GlobalScope, doc.SymbolTable.GlobalScope)
+		mergeGlobalSymbols(doc.PackageSymbols.GlobalScope, doc.SymbolTable.GlobalScope)
 	}
-	for _, pkgFile := range doc.PackageFiles {
-		if pkgFile.Symbols != nil {
-			mergeSymbolTable(doc.PackageSymbols.GlobalScope, pkgFile.Symbols.GlobalScope)
+	uris := make([]string, 0, len(doc.PackageFiles))
+	for pkgURI := range doc.PackageFiles {
+		uris = append(uris, string(pkgURI))
+	}
+	sort.Strings(uris)
+	for _, pkgURI := range uris {
+		pkgFile := doc.PackageFiles[uri.URI(pkgURI)]
+		if pkgFile != nil && pkgFile.Symbols != nil {
+			mergeGlobalSymbols(doc.PackageSymbols.GlobalScope, pkgFile.Symbols.GlobalScope)
 		}
 	}
+	s.mergePackageCHeaders(doc)
+}
 
-	// C headers imported by package files are visible program-wide to the
-	// compiler, so merge their symbols into the document as well.
-	mergePackageCHeaders(doc)
-
-	debugLog.Printf("Merged package symbols from %d files", len(doc.PackageFiles)+1)
+// mergeGlobalSymbols builds the program-wide declaration view. Position-scoped
+// children stay in their owning file's SymbolTable; cloning every child scope
+// from every dependency on each edit was a large source of allocation churn.
+func mergeGlobalSymbols(dst, src *Scope) {
+	if dst == nil || src == nil {
+		return
+	}
+	for name, symbol := range src.Symbols {
+		if _, exists := dst.Symbols[name]; !exists {
+			dst.Symbols[name] = symbol
+		}
+	}
 }
 
 // mergePackageCHeaders adds the C header symbols declared or imported by the
 // program's other files to the current document's header view.
-func mergePackageCHeaders(doc *Document) {
+func (s *Server) mergePackageCHeaders(doc *Document) {
 	if doc == nil {
 		return
 	}
+	viewKey := "view|" + s.cHeaderExtractionKey(doc.AST, doc.URI)
+	uris := make([]string, 0, len(doc.PackageFiles))
+	for pkgURI := range doc.PackageFiles {
+		uris = append(uris, string(pkgURI))
+	}
+	sort.Strings(uris)
+	for _, pkgURI := range uris {
+		pf := doc.PackageFiles[uri.URI(pkgURI)]
+		if pf != nil && hasCHeaderSymbols(pf.CHeaders, pf.CHeaderGlobal) {
+			viewKey += "|" + pkgURI + ":" + fmt.Sprintf("%p", pf.CHeaders) + ":" + fmt.Sprintf("%p", pf.CHeaderGlobal)
+		}
+	}
+	if headers, global, ok := s.cachedCHeaderView(viewKey); ok {
+		doc.CHeaders, doc.CHeaderGlobal = headers, global
+		return
+	}
+	// Extraction-cache maps are immutable shared values. Clone the small
+	// namespace map and shallow symbol maps before adding package headers.
+	headersCopy := make(map[string]*ahoy.CHeaderInfo, len(doc.CHeaders))
+	for namespace, info := range doc.CHeaders {
+		headersCopy[namespace] = info
+	}
+	doc.CHeaders = headersCopy
+	doc.CHeaderGlobal = cloneCHeaderInfo(doc.CHeaderGlobal)
 	if doc.CHeaders == nil {
 		doc.CHeaders = make(map[string]*ahoy.CHeaderInfo)
 	}
@@ -396,11 +541,15 @@ func mergePackageCHeaders(doc *Document) {
 		}
 	}
 
-	for _, pkgFile := range doc.PackageFiles {
-		if pkgFile.AST == nil {
+	for _, pkgURI := range uris {
+		pkgFile := doc.PackageFiles[uri.URI(pkgURI)]
+		if pkgFile == nil || pkgFile.AST == nil {
 			continue
 		}
-		headers, global := extractCHeaderInfoWithURI(pkgFile.AST, pkgFile.URI)
+		headers, global := pkgFile.CHeaders, pkgFile.CHeaderGlobal
+		if headers == nil && global == nil {
+			headers, global = s.extractCHeaderInfoWithURI(pkgFile.AST, pkgFile.URI)
+		}
 		for namespace, header := range headers {
 			if _, exists := doc.CHeaders[namespace]; !exists {
 				doc.CHeaders[namespace] = header
@@ -445,4 +594,5 @@ func mergePackageCHeaders(doc *Document) {
 			}
 		}
 	}
+	s.rememberCHeaderView(viewKey, doc.CHeaders, doc.CHeaderGlobal)
 }

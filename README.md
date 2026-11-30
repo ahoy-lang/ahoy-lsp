@@ -1,317 +1,354 @@
-# Ahoy Language Server Protocol (LSP)
+# Ahoy Language Server
 
-A Language Server Protocol implementation for the Ahoy programming language, providing IDE features like diagnostics, auto-completion, hover information, and more.
+`ahoy-lsp` is the Language Server Protocol implementation for the Ahoy
+programming language. It uses the compiler's tokenizer, parser, semantic checker,
+and formatter directly, so editor behavior stays aligned with `ahoy -lint` and
+`ahoy-bin -format`.
 
-## Architecture
-
-This LSP is structured as a separate module that imports the Ahoy parser and tokenizer from the main Ahoy package:
-
-```
-ahoy-lang/
-├── ahoy/              # Main Ahoy compiler and toolchain
-│   ├── parser.go      # Parser (imported by LSP)
-│   ├── tokenizer.go   # Tokenizer (imported by LSP)
-│   └── ...
-└── ahoy-lsp/          # Language Server (this directory)
-    ├── main.go        # LSP entry point
-    ├── server.go      # Core LSP server
-    ├── diagnostics.go # Syntax error reporting
-    ├── completion.go  # Auto-completion
-    ├── hover.go       # Hover information
-    ├── definition.go  # Go-to-definition
-    ├── symbols.go     # Document symbols
-    └── ...
-```
+The server communicates over stdio and is used by the Zed and VS Code Ahoy
+extensions.
 
 ## Features
 
-- ✅ **Diagnostics** - Real-time syntax error detection
-- ✅ **Hover Information** - Documentation on hover
-- ✅ **Auto-completion** - Context-aware code completion
-- ✅ **Go to Definition** - Navigate to symbol definitions
-- ✅ **Document Symbols** - Outline view of code structure
-- ✅ **Code Actions** - Quick fixes for common issues
-- ✅ **Formatting** - Format the whole document with the shared Ahoy formatter
-- 🚧 **Semantic Tokens** - Semantic syntax highlighting (disabled, needs column tracking)
-- 🚧 **Cross-file Features** - Workspace-wide symbols, references, rename (future)
+| Area | Support |
+| --- | --- |
+| Diagnostics | Immediate versioned syntax diagnostics, then full semantic diagnostics; quick fixes and bounded publication |
+| Completion | Context-aware functions, methods, fields, variables, C headers, and stdlib; ranked and capped |
+| Hover | Symbol types, signatures, struct fields, methods, C declarations, and stdlib help |
+| Navigation | Definition, declaration, cross-file type definition, references, and call hierarchy |
+| Rename | Scope-aware current-file and same-program rename |
+| Semantic tokens | Cached full, range, and delta tokens with source-accurate spans |
+| Signature help | Functions, methods, namespaces, and stdlib calls |
+| Outline | Hierarchical functions, types, fields, enum members, and parameters |
+| Editor structure | Folding ranges, document highlights, and selection ranges |
+| Workspace | Workspace symbols, workspace folders, and resolved package files |
+| Formatting | Whole-document formatting through `ahoy.FormatSource` |
+| Inlay hints | Cached block-end labels; type/parameter hints are not implemented yet |
+| Synchronization | Incremental changes, save notifications, and watched-file refresh when supported |
+| Position encoding | UTF-8 when offered by the client, otherwise UTF-16 |
 
-## Building
+Stdlib go-to-definition prefers the generated
+`~/.cache/ahoy/ahoy_stdlib.c` reference when available. Compiler-builtins fall
+back to the generated `ahoy_stdlib.ahoy` signature.
 
-### Prerequisites
+## Architecture
 
-- Go 1.25 or later
-- Access to the parent `ahoy` directory (for parser/tokenizer imports)
+```text
+Editor
+  │  LSP / JSON-RPC over stdio
+  ▼
+Dispatch ──────────────── bounded request workers
+  │
+  ├── lifecycle / cancellation / document notifications
+  │
+  └── immutable Document snapshots
+          │
+          ├── tokenize + lexical diagnostics
+          ├── token-level program/import scan
+          ├── cached package/import discovery
+          ├── one parser/lint pass for the current file
+          ├── symbol/type/member indexes
+          └── versioned diagnostics + cached editor features
+```
 
-### Build Commands
+Key implementation files:
+
+| File | Responsibility |
+| --- | --- |
+| `main.go` | Stdio transport, CLI modes, clean shutdown |
+| `dispatch.go` | Bounded request queue, deadlines, and `$/cancelRequest` |
+| `server.go` | LSP dispatch, capabilities, document registry, lifecycle |
+| `analysis.go` | Shared open/change analysis pipeline |
+| `debounce.go` | Debounced, latest-edit-wins background analysis |
+| `syntax.go` | Immediate cancellable tokenizer/parser diagnostic pass |
+| `program_context.go` | Siblings, recursive imports, package symbols, open-buffer overlays |
+| `c_header_cache.go` | C-header parsing and header-view caches |
+| `diagnostics.go` | Compiler diagnostics plus LSP-specific checks and publication |
+| `semantic_tokens.go` | Full/range/delta semantic tokens |
+| `positions.go` | UTF-8/UTF-16 conversion and incremental edits |
+| `editor_features.go` | Folding, highlights, workspace symbols, selection ranges |
+| `signature_help.go` | Signature help |
+| `semantic_references.go` | Scope-aware references and rename locations |
+| `call_hierarchy.go` | Incoming and outgoing calls |
+| `workspace.go` | Save, watched files, configuration, and workspace folders |
+
+### Responsiveness and stability
+
+- `didOpen` records the text and replies immediately; analysis runs in the
+  background.
+- `didChange` applies incremental edits immediately and queues a priority
+  syntax-only pass. If it finds errors, they are published right away; a clean
+  quick pass stays silent to avoid warning flicker. This is a syntax-only parse
+  of the current file, not yet an incremental changed-line parser.
+- The full semantic pass runs after a short quiet period: 150 ms normally,
+  300 ms for files over 200 KiB. Its versioned result replaces quick diagnostics.
+- Requests and analyses use bounded workers. Only one analysis per document can
+  run at a time, and newer edits cancel superseded work.
+- Published documents are immutable snapshots. Closing a document removes the
+  registry entry without mutating snapshots still used by requests.
+- Parsing has a cancellation budget and malformed-input progress guards.
+- Stdout is reserved exclusively for framed LSP messages. Debug logs go to
+  stderr.
+
+### Caches and freshness
+
+Parsed imports, C headers, package type indexes, member indexes, semantic tokens,
+and block matches are reused across requests and edits. Caches are bounded.
+
+Open editor buffers take precedence over disk when resolving package files.
+Keystrokes revalidate only the edited file. Saving or externally changing a
+dependency invalidates its caches and reschedules dependent open documents. The
+server requests watched-file registration dynamically when the client supports
+it.
+
+## Requirements
+
+- Go 1.27 or later, as declared by `go.mod`.
+- The sibling `../ahoy/pkg` compiler package. `go.mod` uses:
+
+```go
+replace ahoy => ../ahoy/pkg
+```
+
+Building the Zed extension additionally requires Rust and the
+`wasm32-wasip2` target; see `../zed-ahoy/build.sh`.
+
+## Build and install
+
+From this directory:
 
 ```bash
-# From the ahoy-lsp directory
-go mod tidy           # Download dependencies
-go build -o ahoy-lsp . # Build the repository artifact
-make install          # Build, then install the symlink below
-./build.sh            # Alternative: use the build script
-
-# Do NOT copy the binary into ~/.local/bin. A copy goes stale as soon as the
-# next build replaces ahoy-lsp, and editors will keep running the old server.
+make install
 ```
 
-`make install` (and `build.sh`) installs a symlink:
+This builds `./ahoy-lsp` and installs a symlink:
 
-```
+```text
 ~/.local/bin/ahoy-lsp -> /path/to/ahoy-lang/ahoy-lsp/ahoy-lsp
 ```
 
-Every later `go build -o ahoy-lsp .` or `make` updates the file that the
-symlink points at, so the installed command never disagrees with the
-repository. Restart the editor (or its language server) after a rebuild: a
-running process keeps the binary image it was started with.
+Do not copy the binary into `~/.local/bin`; a copied binary becomes stale after
+a rebuild. `./build.sh` is an alternative that also checks common stale-copy
+locations.
 
-### Build Script
-
-The included `build.sh` script builds and installs the LSP:
+Verify the command the editor will actually start:
 
 ```bash
-chmod +x build.sh
-./build.sh
-```
-
-This will:
-1. Build the `ahoy-lsp` binary
-2. Symlink `~/.local/bin/ahoy-lsp` to it
-3. Warn about stale copied binaries in other PATH directories
-
-Verify what an editor will actually run:
-
-```bash
-which ahoy-lsp
-readlink -f "$(which ahoy-lsp)"
+command -v ahoy-lsp
+readlink -f "$(command -v ahoy-lsp)"
 ahoy-lsp --version
 ```
 
-## Installation
+After rebuilding, restart the Ahoy language server in the editor. A running
+process keeps the binary image it started with.
 
-### For VS Code
+## Editor setup
 
-The LSP is automatically used by the `vscode-ahoy` extension. Just install the extension:
+### Zed
+
+Build/install the extension from its own directory:
+
+```bash
+cd ../zed-ahoy
+./build.sh
+```
+
+The development build prepares the local tree-sitter grammar and symlinks the
+extension into Zed's installed-extension directory. The extension starts the
+`ahoy-lsp` found on `PATH`, so install the LSP first with `make install`.
+
+After changing either the extension or LSP, restart the language server or Zed.
+
+### VS Code
 
 ```bash
 cd ../vscode-ahoy
 npm install
-npm run package        # Creates .vsix file
-code --install-extension vscode-ahoy-0.0.1.vsix
+npm run package
+code --install-extension ahoy-lang-0.1.0.vsix
 ```
 
-### For Zed
+The extension includes an **Ahoy: Restart Language Server** command.
 
-The LSP is used by the Zed extension. Build and install:
-
-```bash
-cd ../zed-ahoy
-cargo build --release
-mkdir -p ~/.local/share/zed/extensions/installed/ahoy
-cp -r extension.toml languages grammars target/wasm32-wasi/release/zed_ahoy.wasm \
-    ~/.local/share/zed/extensions/installed/ahoy/
-```
-
-### Manual Installation (Any Editor)
+## CLI modes
 
 ```bash
-# Build and install a symlink (never copy: a copy goes stale)
-cd ahoy-lsp
-make install
-
-# Ensure ~/.local/bin is in your PATH
-export PATH="$HOME/.local/bin:$PATH"
-
-# Verify installation: --version prints the resolved binary path
+# Print version, VCS revision, and resolved executable path
 ahoy-lsp --version
-which ahoy-lsp
-readlink -f "$(which ahoy-lsp)"
-```
 
-## Usage
+# Validate one file with the same package context used by the LSP
+ahoy-lsp --validate path/to/file.ahoy
 
-### Running the Server
-
-The LSP communicates via JSON-RPC over stdio:
-
-```bash
+# Start the stdio language server
 ahoy-lsp
 ```
 
-The server will:
-1. Read LSP protocol messages from stdin
-2. Parse Ahoy code using the imported parser
-3. Send responses and notifications to stdout
-4. Log debug information to stderr when `AHOY_LSP_DEBUG=1` is set
-
-### Testing
-
-Test files are included:
+For example, the Bell editor entry point can be checked with:
 
 ```bash
-# test.ahoy contains valid Ahoy syntax examples
-cat test.ahoy
-
-# Manual protocol test
-echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}' | ahoy-lsp
+ahoy-lsp --validate ../bell/editor/main.ahoy
 ```
 
-## Development
+## Testing and benchmarks
 
-### Module Structure
-
-The `go.mod` uses a `replace` directive to import the local Ahoy package:
-
-```go
-module github.com/ahoy-lang/ahoy-lsp
-
-require (
-    github.com/ahoy-lang/ahoy v0.0.0  // Parser & tokenizer
-    go.lsp.dev/jsonrpc2 v0.10.0
-    go.lsp.dev/protocol v0.12.0
-    // ...
-)
-
-// Use local ahoy package during development
-replace github.com/ahoy-lang/ahoy => ../ahoy
-```
-
-This means:
-- **No code duplication** - Parser and tokenizer are always in sync
-- **Easy development** - Changes to the parser are immediately available
-- **Clean separation** - LSP and compiler are separate concerns
-- **Future-ready** - Can switch to GitHub imports when stable
-
-### Importing Ahoy Code
-
-In LSP files, import the Ahoy package:
-
-```go
-import "github.com/ahoy-lang/ahoy"
-
-// Use parser
-tokens := ahoy.Tokenize(code)
-ast, errors := ahoy.Parse(tokens)
-
-// Access types
-var token ahoy.Token
-var node *ahoy.ASTNode
-var err ahoy.ParseError
-```
-
-### Adding New Features
-
-1. **Diagnostics** - Add error detection in `diagnostics.go`
-2. **Completion** - Add completion items in `completion.go`
-3. **Hover** - Add hover information in `hover.go`
-4. **Definition** - Enhance symbol tracking in `definition.go`
-5. **Symbols** - Update symbol extraction in `symbols.go`
-
-### Debugging
-
-Debug logging is opt-in because the server logs per-symbol details that are
-expensive to write while parsing large files:
+Run the LSP suite:
 
 ```bash
-# Enable verbose logging to stderr
-AHOY_LSP_DEBUG=1 ahoy-lsp 2>debug.log
-
-# Or in your editor, set AHOY_LSP_DEBUG=1 for the server's environment
+go test ./...
+go test -race ./...
+go vet ./...
 ```
 
-Common log messages:
-- `Starting Ahoy Language Server...` - Server initialized
-- `Initialized with capabilities...` - Handshake complete
-- `Error parsing file:` - Parser errors (check syntax)
-- Handler panic: - Critical error (report as bug)
+`make test` builds the binary and runs `go test ./...`.
+
+The framed stdio integration test verifies that lexical errors cannot pollute
+stdout and that shutdown exits cleanly:
+
+```bash
+go test -run '^TestProtocolFramingLexicalDiagnosticsAndCleanExit$' -count=1 -v
+```
+
+Run the compiler/parser tests as well:
+
+```bash
+cd ../ahoy/pkg
+go test ./...
+go test -race ./...
+go vet ./...
+```
+
+Benchmarks use the real Bell editor file when it is present:
+
+```bash
+go test -run '^$' \
+  -bench 'Benchmark(OpenBellEditor|WarmBellEdit|WarmTilemapEdit|TilemapSyntaxOnly|SemanticTokensCached|ScopeLookup|BlockStartCached|CompletionGeneral|InlayHintFull)$' \
+  -benchmem -benchtime=3x
+```
+
+Representative local results on the Bell editor:
+
+| Benchmark | Result |
+| --- | ---: |
+| Cold open plus diagnostics | about 279 ms / 233 MB allocations |
+| Warm Bell edit plus diagnostics | about 83 ms / 52 MB allocations |
+| `tilemap.ahoy` tokenize + syntax-only pass | about 1.7 ms / 1.7 MB allocations |
+| Warm `tilemap.ahoy` edit plus diagnostics | about 90–105 ms / 18 MB allocations |
+| Cached semantic tokens | about 113 ns / zero allocations |
+| Scope lookup | about 410 ns / zero allocations |
+| General completion | about 5.2 ms, capped at 300 items |
+| Full-range inlay hints | about 0.55 ms |
+
+A two-document live soak completed more than 1,700 incremental edit/save cycles
+without an LSP restart, with clean exit and roughly 6.35 ms p95 interactive
+request latency. With five Bell documents open, a `tilemap.ahoy` edit published
+quick lexical/syntax diagnostics in about 1.4 ms and full semantic diagnostics in
+about 275 ms, without rescheduling the other four documents. See
+[PERFORMANCE_AND_STABILITY_REVIEW.md](PERFORMANCE_AND_STABILITY_REVIEW.md)
+for the full review and verification details.
+
+## Debugging
+
+Debug logging is opt-in and writes only to stderr:
+
+```bash
+AHOY_LSP_DEBUG=1 ahoy-lsp 2>ahoy-lsp.log
+```
+
+For Zed, set `AHOY_LSP_DEBUG=1` in the environment used to launch Zed, then
+restart the language server. Useful events include request dispatch, background
+revalidation, cache activity, panics, and transport errors.
+
+Never write diagnostics or logging to stdout from `ahoy/pkg`; stdout is the LSP
+byte stream.
 
 ## Troubleshooting
 
-### Server Not Starting
+### The editor cannot find `ahoy-lsp`
 
-**Problem:** Editor can't find `ahoy-lsp`
-
-**Solution:**
 ```bash
-# Verify the binary exists
-which ahoy-lsp
-
-# If not found, rebuild and install the symlink
-cd ahoy-lsp
+command -v ahoy-lsp
 make install
-
-# Ensure PATH includes ~/.local/bin
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-### No Diagnostics Appearing
+Restart the editor after changing its environment.
 
-**Problem:** Syntax errors not highlighted
+### The editor is running an old build
 
-**Solution:**
-- Verify your Ahoy syntax is actually incorrect
-- Check that the file is saved (LSP updates on save)
-- Check editor's LSP output/logs for parsing errors
-- Test with known-bad syntax: `xyz 123 invalid syntax here`
-
-### Hover/Completion Not Working
-
-**Problem:** No information on hover or no completions
-
-**Solution:**
-- Ensure you're hovering over a valid symbol
-- Check that the document has been successfully parsed
-- Verify the LSP server is running (check editor logs)
-- Try restarting the LSP server (command palette: "Restart Language Server")
-
-### Import Errors When Building
-
-**Problem:** `cannot find package "github.com/ahoy-lang/ahoy"`
-
-**Solution:**
 ```bash
-# The replace directive should handle this, but if not:
-cd ahoy-lsp
-go mod tidy
-
-# Verify the replace directive exists in go.mod
-grep "replace" go.mod
-
-# Should show: replace github.com/ahoy-lang/ahoy => ../ahoy
+ahoy-lsp --version
+readlink -f "$(command -v ahoy-lsp)"
 ```
 
-## Future Enhancements
+The `binary` line should point into this repository. Rebuild with `make install`
+and restart the language server.
 
-### Short Term
-- [ ] Add column tracking to parser for precise ranges
-- [ ] Re-enable semantic tokens once column tracking is added
-- [ ] Implement workspace symbols
-- [ ] Add find references support
-- [ ] Implement rename support
+### Diagnostics or completion are missing
 
-### Long Term
-- [ ] Cross-file type inference
-- [ ] Workspace-wide diagnostics
-- [ ] Refactoring actions
-- [ ] Debugger protocol support
-- [ ] Publish to GitHub and remove replace directive
+- Confirm the file is associated with the `ahoy` language and has an `.ahoy`
+  extension.
+- Allow the debounce interval to finish after typing.
+- Hover or complete over a declared symbol.
+- Check the editor's language-server log and, if needed, enable
+  `AHOY_LSP_DEBUG=1`.
+- Validate the file directly with `ahoy-lsp --validate`.
 
-## Contributing
+### Cross-file names are stale
 
-When making changes:
+Save the changed dependency or ensure the client supports watched-file
+notifications. Unsaved open buffers are used as overlays, but unopened files are
+read from disk.
 
-1. **Parser changes** - Update `../ahoy/parser.go` and rebuild
-2. **LSP changes** - Update files in this directory
-3. **Test** - Ensure both VS Code and Zed extensions still work
-4. **Document** - Update this README with new features
+### Build reports a missing `ahoy` package
 
-## License
+Run from `ahoy-lsp` and keep the sibling compiler checkout in place:
 
-Part of the Ahoy programming language project.
+```bash
+go mod tidy
+grep '^replace ahoy' go.mod
+# replace ahoy => ../ahoy/pkg
+```
+
+## Current limitations and next steps
+
+The highest-value follow-ups are:
+
+1. Pull diagnostics (`textDocument/diagnostic`) and diagnostic refresh.
+2. Completion-item resolution, richer snippets, and completion tests in Zed.
+3. Real type/parameter inlay hints.
+4. Range formatting and on-type formatting.
+5. Code lenses and more refactoring actions.
+6. Deeper cross-file generic inference and diagnostics for unopened workspace
+   files.
+7. CI benchmark thresholds and a longer automated Zed soak.
+8. Publishing the extensions and replacing the local `ahoy` module dependency
+   with a versioned module.
+
+## Development notes
+
+The module name is `ahoy-lsp`; the compiler package is imported as `ahoy`:
+
+```go
+import "ahoy"
+
+tokens, lexicalErrors := ahoy.TokenizeWithDiagnostics(source)
+ast, diagnostics := ahoy.ParseLintWithPathContext(ctx, tokens, path)
+```
+
+Use the cancellable parser entry points in long-lived tools. Library code must
+return diagnostics as data rather than printing them.
+
+When adding an LSP method:
+
+1. Register the handler in `server.go`.
+2. Advertise the matching capability in `handleInitialize`.
+3. Use immutable document snapshots and the negotiated position encoding.
+4. Add unit tests and, for transport behavior, a framed stdio integration test.
+5. Add a benchmark for any whole-document or package-wide work.
 
 ## Links
 
-- [Ahoy Repository](https://github.com/ahoy-lang/ahoy)
-- [LSP Specification](https://microsoft.github.io/language-server-protocol/)
-- [go.lsp.dev Documentation](https://pkg.go.dev/go.lsp.dev)
+- [Ahoy repository](https://github.com/ahoy-lang/ahoy)
+- [Performance and stability review](PERFORMANCE_AND_STABILITY_REVIEW.md)
+- [LSP specification](https://microsoft.github.io/language-server-protocol/)
+- [go.lsp.dev documentation](https://pkg.go.dev/go.lsp.dev)

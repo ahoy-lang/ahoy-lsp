@@ -56,7 +56,7 @@ func checkDuplicateFunctionDefinitions(doc *Document) []protocol.Diagnostic {
 
 	// Check against all functions in ALL package files
 	for funcName, thisDef := range thisFuncs {
-		debugLog.Printf("[DupFunc] Checking function %s at line %d in %s", funcName, thisDef.line, thisDef.file)
+		debugf("[DupFunc] Checking function %s at line %d in %s", funcName, thisDef.line, thisDef.file)
 
 		// Check each package file for this function. Imported packages are a
 		// separate namespace at build time; only same-program sibling files
@@ -85,7 +85,7 @@ func checkDuplicateFunctionDefinitions(doc *Document) []protocol.Diagnostic {
 
 			if foundFunc := findFunc(pkgFile.AST); foundFunc != nil {
 				// Found the same function name in another file
-				debugLog.Printf("[DupFunc]   Found duplicate in %s at line %d", pkgURI, foundFunc.Line)
+				debugf("[DupFunc]   Found duplicate in %s at line %d", pkgURI, foundFunc.Line)
 
 				// Get the other file name (just filename, not full path)
 				otherFile := string(pkgURI)

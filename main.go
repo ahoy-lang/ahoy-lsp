@@ -7,19 +7,18 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"runtime"
 	"runtime/debug"
 	"strings"
-	"time"
-
-	"ahoy"
 
 	"go.lsp.dev/jsonrpc2"
 	"go.lsp.dev/protocol"
 	"go.lsp.dev/uri"
 )
 
-var debugLog *log.Logger
+var (
+	debugLog     *log.Logger
+	debugEnabled bool
+)
 
 // lspVersion reports the running executable and its VCS revision. Comparing
 // this with `ls -l ~/.local/bin/ahoy-lsp` makes a stale installed copy obvious.
@@ -70,6 +69,7 @@ func init() {
 	case "", "0", "false", "no", "off":
 	default:
 		out = os.Stderr
+		debugEnabled = true
 	}
 	debugLog = log.New(out, "[ahoy-lsp] ", log.LstdFlags)
 }
@@ -92,18 +92,11 @@ func main() {
 		return
 	}
 
-	debugLog.Println("Starting Ahoy Language Server")
+	debugln("Starting Ahoy Language Server")
 
-	// Set aggressive garbage collection to prevent memory buildup
-	debug.SetGCPercent(20) // Run GC more frequently (default is 100)
-
-	// Set memory limit to prevent system crashes
-	// This will cause the runtime to GC more aggressively as we approach the limit
-	debug.SetMemoryLimit(500 * 1024 * 1024) // 500MB limit
-
-	// Start memory monitor goroutine
-	go monitorMemory()
-
+	// Use the runtime's normal GC policy. Forced GC and an artificially low
+	// GOGC made allocation-heavy editor requests slower without bounding live
+	// caches; cache sizes are controlled explicitly instead.
 	ctx := context.Background()
 
 	// Create stdio stream for communication with editor
@@ -112,26 +105,27 @@ func main() {
 
 	// Create server
 	server := NewServer(conn)
-	debugLog.Println("Server created successfully")
+	debugln("Server created successfully")
 
-	// Start JSON-RPC handler
-	handler := jsonrpc2.ReplyHandler(server.Handle)
-	conn.Go(ctx, handler)
-	debugLog.Println("Handler started, waiting for requests")
+	// Dispatch keeps the transport read loop responsive while bounded workers
+	// handle expensive requests.
+	conn.Go(ctx, server.Dispatch)
+	debugln("Handler started, waiting for requests")
 
-	// Wait for connection to close
-	<-conn.Done()
-
-	debugLog.Println("Connection closed")
-
-	// Check for errors
-	if err := conn.Err(); err != nil {
-		debugLog.Printf("LSP connection error: %v\n", err)
-		fmt.Fprintf(os.Stderr, "LSP connection error: %v\n", err)
-		os.Exit(1)
+	select {
+	case code := <-server.exitCh:
+		_ = conn.Close()
+		os.Exit(code)
+	case <-conn.Done():
+		debugln("Connection closed")
+		if err := conn.Err(); err != nil {
+			debugf("LSP connection error: %v", err)
+			fmt.Fprintf(os.Stderr, "LSP connection error: %v\n", err)
+			os.Exit(1)
+		}
 	}
 
-	debugLog.Println("Shutting down cleanly")
+	debugln("Shutting down cleanly")
 }
 
 func runValidate(filename string) {
@@ -148,37 +142,11 @@ func runValidate(filename string) {
 		os.Exit(1)
 	}
 
-	// Import ahoy package
-	tokens := ahoy.Tokenize(string(content))
-	// Parse syntax first; the semantic checks need every name declared by the
-	// program's siblings and imports, so they run after loadPackageFiles in
-	// revalidateWithProgramNames.
-	ast, parseErrors := ahoy.ParseSyntaxWithPath(tokens, filename)
-
-	doc := &Document{
-		URI:     uri.URI("file://" + filename),
-		Content: string(content),
-		Lines:   splitLines(string(content)),
-		Tokens:  tokens,
-		AST:     ast,
-		Errors:  parseErrors,
-	}
-
-	// A file that belongs to a program must be validated with every name the
-	// program declares: same-directory siblings and recursive imports. The
-	// compiler's -lint does the same; ParseLintWithPathInProgram is its entry
-	// point. loadPackageFiles builds that context, and revalidateWithProgramNames
-	// reruns the semantic checks with the merged names.
-	if doc.AST != nil {
-		doc.SymbolTable = BuildSymbolTableWithFile(doc.AST, string(doc.URI))
-		doc.CHeaders, doc.CHeaderGlobal = extractCHeaderInfoWithURI(doc.AST, doc.URI)
-		doc.ProgramName = extractProgramName(doc.AST)
-		dummyServer := &Server{
-			documents: make(map[uri.URI]*Document),
-		}
-		dummyServer.loadPackageFiles(doc)
-		dummyServer.revalidateWithProgramNames(doc)
-	}
+	docURI := uri.URI("file://" + filename)
+	doc := newDocumentSnapshot(docURI, string(content), 0, 0)
+	dummyServer := NewServer(nil)
+	dummyServer.documents[docURI] = doc
+	dummyServer.analyzeDocument(context.Background(), doc)
 
 	// Check syntax errors. Warnings print but do not fail validation: only
 	// fatal diagnostics exit nonzero.
@@ -318,43 +286,7 @@ func runValidate(filename string) {
 }
 
 func splitLines(content string) []string {
-	lines := []string{}
-	current := ""
-	for _, ch := range content {
-		if ch == '\n' {
-			lines = append(lines, current)
-			current = ""
-		} else {
-			current += string(ch)
-		}
-	}
-	if current != "" {
-		lines = append(lines, current)
-	}
-	return lines
-}
-
-// monitorMemory periodically logs memory usage and forces GC if needed
-func monitorMemory() {
-	ticker := time.NewTicker(memoryMonitorInterval)
-	defer ticker.Stop()
-
-	for range ticker.C {
-		var m runtime.MemStats
-		runtime.ReadMemStats(&m)
-
-		allocMB := m.Alloc / 1024 / 1024
-		sysMB := m.Sys / 1024 / 1024
-
-		debugLog.Printf("Memory: Alloc=%dMB Sys=%dMB NumGC=%d", allocMB, sysMB, m.NumGC)
-
-		// Force GC if memory usage is high
-		if allocMB > 300 {
-			debugLog.Printf("High memory usage detected, forcing GC")
-			runtime.GC()
-			debug.FreeOSMemory()
-		}
-	}
+	return strings.Split(content, "\n")
 }
 
 // stdrwc implements io.ReadWriteCloser for stdio communication
@@ -373,4 +305,18 @@ func (stdrwc) Close() error {
 		return err
 	}
 	return os.Stdout.Close()
+}
+
+// debugf/debugln keep disabled logging allocation-free. Passing a disabled
+// log.Logger directly to Printf still formats every per-symbol message.
+func debugf(format string, args ...interface{}) {
+	if debugEnabled {
+		debugLog.Printf(format, args...)
+	}
+}
+
+func debugln(args ...interface{}) {
+	if debugEnabled {
+		debugLog.Println(args...)
+	}
 }

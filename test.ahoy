@@ -13,7 +13,7 @@ tekkk::[]
 tekkst::9
 test:"kjklkjlk"
 
-@ greet :: | name:string |:
+@ greet | name:string | do
 	ahoy(f"Hello, {}")
 	ahoy(f"Hello, {}")
 	ahoy(f"Hello, {}")
@@ -54,7 +54,7 @@ switch possible_color:
   _: ahoy ("Unknown color")
 $
 
-@ greet2 :: | name:string | void:
+@ greet2 | name:string | void do
 	ahoy("Hello,")
 $
 
@@ -70,7 +70,7 @@ enum burger:
 	ONE TWO THREE
 $
 
-@ bobkkk :: |test:string|: print("This is a test") $
+@ bobkkk |test:string| do print("This is a test") $
 
 ? Test operators till
 result: 5 plus 3

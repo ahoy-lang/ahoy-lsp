@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -55,11 +56,12 @@ const (
 
 // Scope represents a lexical scope
 type Scope struct {
-	Parent    *Scope
-	Symbols   map[string]*Symbol
-	Children  []*Scope
-	StartLine int
-	EndLine   int
+	Parent        *Scope
+	Symbols       map[string]*Symbol
+	Children      []*Scope
+	childrenIndex []*Scope // sorted by StartLine; nil means unindexed
+	StartLine     int
+	EndLine       int
 }
 
 func NewScope(parent *Scope) *Scope {
@@ -223,23 +225,45 @@ func (st *SymbolTable) lookupAny(name string) *Symbol {
 // LookupAtPosition looks up a symbol by name at a specific position, considering scope
 func (st *SymbolTable) LookupAtPosition(name string, line, column int) *Symbol {
 	scope := st.findScopeAtPosition(st.GlobalScope, line)
-	debugLog.Printf("LookupAtPosition: Looking for '%s' at line %d, found scope: %v", name, line, scope != nil)
+	if debugEnabled {
+		debugf("LookupAtPosition: Looking for '%s' at line %d, found scope: %v", name, line, scope != nil)
+	}
 	if scope != nil {
-		if scope != st.GlobalScope {
-			debugLog.Printf("LookupAtPosition: Using local scope (line %d-%d) with %d symbols", scope.StartLine, scope.EndLine, len(scope.Symbols))
+		if debugEnabled && scope != st.GlobalScope {
+			debugf("LookupAtPosition: Using local scope (line %d-%d) with %d symbols", scope.StartLine, scope.EndLine, len(scope.Symbols))
 			for symName := range scope.Symbols {
-				debugLog.Printf("  - Symbol in scope: %s", symName)
+				debugf("  - Symbol in scope: %s", symName)
 			}
 		}
 		result := scope.Lookup(name)
-		debugLog.Printf("LookupAtPosition: Symbol '%s' found in scope: %v", name, result != nil)
+		if debugEnabled {
+			debugf("LookupAtPosition: Symbol '%s' found in scope: %v", name, result != nil)
+		}
 		return result
 	}
-	debugLog.Printf("LookupAtPosition: No scope found, checking global")
+	if debugEnabled {
+		debugf("LookupAtPosition: No scope found, checking global")
+	}
 	return st.GlobalScope.Lookup(name)
 }
 
-// findScopeAtPosition finds the innermost scope that contains the given position
+func (st *SymbolTable) indexScopeTree(scope *Scope) {
+	if scope == nil {
+		return
+	}
+	scope.childrenIndex = append([]*Scope(nil), scope.Children...)
+	sort.SliceStable(scope.childrenIndex, func(i, j int) bool {
+		if scope.childrenIndex[i].StartLine != scope.childrenIndex[j].StartLine {
+			return scope.childrenIndex[i].StartLine < scope.childrenIndex[j].StartLine
+		}
+		return scope.childrenIndex[i].EndLine < scope.childrenIndex[j].EndLine
+	})
+	for _, child := range scope.Children {
+		st.indexScopeTree(child)
+	}
+}
+
+// findScopeAtPosition finds the innermost scope that contains the given position.
 func (st *SymbolTable) findScopeAtPosition(scope *Scope, line int) *Scope {
 	if scope == nil {
 		return nil
@@ -250,15 +274,36 @@ func (st *SymbolTable) findScopeAtPosition(scope *Scope, line int) *Scope {
 	// to end on, so its scope is left open to the end of the file (999999) and
 	// a first-match walk handed every later position that empty scope.
 	var best *Scope
-	for _, child := range scope.Children {
-		if child == nil || line < child.StartLine {
-			continue
+	children := scope.childrenIndex
+	if children == nil {
+		// Hand-built scopes in tests/tools may not have been indexed yet.
+		for _, child := range scope.Children {
+			if child == nil || line < child.StartLine || (child.EndLine != 0 && line > child.EndLine) {
+				continue
+			}
+			if best == nil || child.StartLine > best.StartLine {
+				best = child
+			}
 		}
-		if child.EndLine != 0 && line > child.EndLine {
-			continue
+	} else {
+		// Rightmost child whose start is at/before the requested line, then
+		// walk backward only when overlapping ranges exclude that child.
+		lo, hi := 0, len(children)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if children[mid].StartLine <= line {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
 		}
-		if best == nil || child.StartLine > best.StartLine {
+		for i := lo - 1; i >= 0; i-- {
+			child := children[i]
+			if child.EndLine != 0 && line > child.EndLine {
+				continue
+			}
 			best = child
+			break
 		}
 	}
 	if best != nil {
@@ -350,6 +395,7 @@ func BuildSymbolTableWithFile(ast *ahoy.ASTNode, filePath string, inferredParams
 	}
 
 	st.walkNode(ast, 0)
+	st.indexScopeTree(st.GlobalScope)
 	return st
 }
 
@@ -391,13 +437,13 @@ func (st *SymbolTable) walkNode(node *ahoy.ASTNode, depth int) {
 
 	// Prevent excessive recursion depth to avoid stack overflow and memory issues
 	if depth > 1000 {
-		debugLog.Printf("WARNING: Maximum recursion depth reached at depth %d", depth)
+		debugf("WARNING: Maximum recursion depth reached at depth %d", depth)
 		return
 	}
 
 	// Prevent cycles - check if we have too many children
 	if len(node.Children) > 1000 {
-		debugLog.Printf("WARNING: Node has too many children: %d", len(node.Children))
+		debugf("WARNING: Node has too many children: %d", len(node.Children))
 		return
 	}
 
@@ -452,7 +498,7 @@ func (st *SymbolTable) walkNode(node *ahoy.ASTNode, depth int) {
 		// Enter function scope
 		st.EnterScope()
 		st.CurrentScope.StartLine = node.Line
-		debugLog.Printf("Entered function '%s' scope at line %d", funcName, node.Line)
+		debugf("Entered function '%s' scope at line %d", funcName, node.Line)
 
 		// Add parameters as symbols in function scope
 		if len(node.Children) > 0 {
@@ -474,7 +520,7 @@ func (st *SymbolTable) walkNode(node *ahoy.ASTNode, depth int) {
 								inferredType := inferredTypes[paramIdx]
 								if inferredType != "generic" && inferredType != "any" && inferredType != "" {
 									paramType = inferredType
-									debugLog.Printf("Using inferred type '%s' for parameter '%s' in function '%s'", paramType, paramNode.Value, funcName)
+									debugf("Using inferred type '%s' for parameter '%s' in function '%s'", paramType, paramNode.Value, funcName)
 								}
 							}
 						}
@@ -486,7 +532,7 @@ func (st *SymbolTable) walkNode(node *ahoy.ASTNode, depth int) {
 							Line:   paramLine,
 							Column: paramNode.Column,
 						}
-						debugLog.Printf("Adding parameter '%s' (type: %s) at line %d col %d to function scope", paramNode.Value, paramType, paramLine, paramNode.Column)
+						debugf("Adding parameter '%s' (type: %s) at line %d col %d to function scope", paramNode.Value, paramType, paramLine, paramNode.Column)
 						st.AddSymbol(paramSymbol)
 					}
 				}
@@ -507,7 +553,7 @@ func (st *SymbolTable) walkNode(node *ahoy.ASTNode, depth int) {
 					endLine = 999999
 				}
 				st.CurrentScope.EndLine = endLine
-				debugLog.Printf("Function '%s' scope EndLine set to %d", funcName, endLine)
+				debugf("Function '%s' scope EndLine set to %d", funcName, endLine)
 			}
 		}
 
@@ -536,7 +582,7 @@ func (st *SymbolTable) walkNode(node *ahoy.ASTNode, depth int) {
 			symbol.Fields = st.extractObjectLiteralFields(node.Children[0])
 		}
 
-		debugLog.Printf("Adding variable '%s' (type: %s) to scope at line %d (scope lines: %d-%d)",
+		debugf("Adding variable '%s' (type: %s) to scope at line %d (scope lines: %d-%d)",
 			varName, varType, node.Line, st.CurrentScope.StartLine, st.CurrentScope.EndLine)
 		st.AddSymbol(symbol)
 
@@ -899,7 +945,7 @@ func (st *SymbolTable) walkNode(node *ahoy.ASTNode, depth int) {
 						Line:   loopVar.Line,
 						Column: loopVar.Column,
 					}
-					debugLog.Printf("Adding loop variable '%s' at line %d col %d", loopVar.Value, loopVar.Line, loopVar.Column)
+					debugf("Adding loop variable '%s' at line %d col %d", loopVar.Value, loopVar.Line, loopVar.Column)
 					st.AddSymbol(symbol)
 				}
 			}
@@ -925,7 +971,7 @@ func (st *SymbolTable) walkNode(node *ahoy.ASTNode, depth int) {
 						Line:   keyVar.Line,
 						Column: keyVar.Column,
 					}
-					debugLog.Printf("Adding loop key variable '%s' at line %d col %d", keyVar.Value, keyVar.Line, keyVar.Column)
+					debugf("Adding loop key variable '%s' at line %d col %d", keyVar.Value, keyVar.Line, keyVar.Column)
 					st.AddSymbol(symbol)
 				}
 				if valueVar.Type == ahoy.NODE_IDENTIFIER {
@@ -936,7 +982,7 @@ func (st *SymbolTable) walkNode(node *ahoy.ASTNode, depth int) {
 						Line:   valueVar.Line,
 						Column: valueVar.Column,
 					}
-					debugLog.Printf("Adding loop value variable '%s' at line %d col %d", valueVar.Value, valueVar.Line, valueVar.Column)
+					debugf("Adding loop value variable '%s' at line %d col %d", valueVar.Value, valueVar.Line, valueVar.Column)
 					st.AddSymbol(symbol)
 				}
 			}
@@ -952,7 +998,7 @@ func (st *SymbolTable) walkNode(node *ahoy.ASTNode, depth int) {
 					Line:   loopVar.Line,
 					Column: loopVar.Column,
 				}
-				debugLog.Printf("Adding range loop variable '%s' at line %d col %d", loopVar.Value, loopVar.Line, loopVar.Column)
+				debugf("Adding range loop variable '%s' at line %d col %d", loopVar.Value, loopVar.Line, loopVar.Column)
 				st.AddSymbol(symbol)
 			}
 
@@ -967,7 +1013,7 @@ func (st *SymbolTable) walkNode(node *ahoy.ASTNode, depth int) {
 					Line:   loopVar.Line,
 					Column: loopVar.Column,
 				}
-				debugLog.Printf("Adding while loop variable '%s' at line %d col %d", loopVar.Value, loopVar.Line, loopVar.Column)
+				debugf("Adding while loop variable '%s' at line %d col %d", loopVar.Value, loopVar.Line, loopVar.Column)
 				st.AddSymbol(symbol)
 			}
 
@@ -982,7 +1028,7 @@ func (st *SymbolTable) walkNode(node *ahoy.ASTNode, depth int) {
 					Line:   loopVar.Line,
 					Column: loopVar.Column,
 				}
-				debugLog.Printf("Adding count loop variable '%s' at line %d col %d", loopVar.Value, loopVar.Line, loopVar.Column)
+				debugf("Adding count loop variable '%s' at line %d col %d", loopVar.Value, loopVar.Line, loopVar.Column)
 				st.AddSymbol(symbol)
 			}
 		}
@@ -1123,17 +1169,17 @@ func (st *SymbolTable) inferType(node *ahoy.ASTNode) string {
 		if sym := st.Lookup(funcName); sym != nil {
 			returnType := sym.Type
 
-			debugLog.Printf("DEBUG inferType: Function %s has return type: %s", funcName, returnType)
+			debugf("DEBUG inferType: Function %s has return type: %s", funcName, returnType)
 
 			// If function has infer/generic/any return type, actually infer it
 			if returnType == "infer" || returnType == "" || returnType == "generic" || returnType == "any" || strings.Contains(returnType, "generic") || strings.Contains(returnType, "any") {
-				debugLog.Printf("DEBUG inferType: Need to infer for %s", funcName)
+				debugf("DEBUG inferType: Need to infer for %s", funcName)
 
 				// Find the function node in the AST
 				funcNode := st.functionDeclaration(funcName)
 
 				if funcNode != nil {
-					debugLog.Printf("DEBUG inferType: Found function node for %s", funcName)
+					debugf("DEBUG inferType: Found function node for %s", funcName)
 				}
 
 				// Infer argument types from the call
@@ -1143,21 +1189,21 @@ func (st *SymbolTable) inferType(node *ahoy.ASTNode) string {
 					argTypes = append(argTypes, argType)
 				}
 
-				debugLog.Printf("DEBUG inferType: Argument types: %v", argTypes)
+				debugf("DEBUG inferType: Argument types: %v", argTypes)
 
 				// Infer actual return types by tracing through function
 				if funcNode != nil && st.Doc != nil {
 					inferredTypes := inferFunctionReturnTypes(funcNode, argTypes, st.Doc)
-					debugLog.Printf("DEBUG inferType: Inferred types: %v", inferredTypes)
+					debugf("DEBUG inferType: Inferred types: %v", inferredTypes)
 					if len(inferredTypes) > 0 {
 						result := strings.Join(inferredTypes, ",")
-						debugLog.Printf("DEBUG inferType: Returning inferred type: %s", result)
+						debugf("DEBUG inferType: Returning inferred type: %s", result)
 						return result
 					}
 				}
 			}
 
-			debugLog.Printf("DEBUG inferType: Returning original type: %s", returnType)
+			debugf("DEBUG inferType: Returning original type: %s", returnType)
 			return returnType
 		}
 		// The callee may be declared later in the file: walkNode visits

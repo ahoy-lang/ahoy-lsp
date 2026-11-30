@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"ahoy"
@@ -15,7 +16,7 @@ import (
 func (s *Server) handlePrepareRename(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) error {
 	var params protocol.PrepareRenameParams
 	if err := json.Unmarshal(req.Params(), &params); err != nil {
-		debugLog.Printf("Failed to unmarshal params in rename_references.go: %v", err)
+		debugf("Failed to unmarshal params in rename_references.go: %v", err)
 		return reply(ctx, nil, nil)
 	}
 
@@ -32,6 +33,7 @@ func (s *Server) handlePrepareRename(ctx context.Context, reply jsonrpc2.Replier
 
 	// Get the exact word boundaries from the line
 	lineText := doc.Lines[params.Position.Line]
+	params.Position.Character = uint32(lspCharacterToByte(lineText, int(params.Position.Character), doc.PositionEncoding))
 	start := int(params.Position.Character)
 	end := int(params.Position.Character)
 
@@ -49,11 +51,11 @@ func (s *Server) handlePrepareRename(ctx context.Context, reply jsonrpc2.Replier
 	result := protocol.Range{
 		Start: protocol.Position{
 			Line:      params.Position.Line,
-			Character: uint32(start),
+			Character: uint32(byteOffsetToLSPCharacter(lineText, start, doc.PositionEncoding)),
 		},
 		End: protocol.Position{
 			Line:      params.Position.Line,
-			Character: uint32(end),
+			Character: uint32(byteOffsetToLSPCharacter(lineText, end, doc.PositionEncoding)),
 		},
 	}
 
@@ -64,7 +66,7 @@ func (s *Server) handlePrepareRename(ctx context.Context, reply jsonrpc2.Replier
 func (s *Server) handleRename(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) error {
 	var params protocol.RenameParams
 	if err := json.Unmarshal(req.Params(), &params); err != nil {
-		debugLog.Printf("Failed to unmarshal params in rename_references.go: %v", err)
+		debugf("Failed to unmarshal params in rename_references.go: %v", err)
 		return reply(ctx, nil, nil)
 	}
 
@@ -73,31 +75,21 @@ func (s *Server) handleRename(ctx context.Context, reply jsonrpc2.Replier, req j
 		return reply(ctx, nil, nil)
 	}
 
+	baseReply := reply
+	reply = func(ctx context.Context, result interface{}, err error) error {
+		s.localizeNavigationResult(result)
+		return baseReply(ctx, result, err)
+	}
+
 	// Find the symbol at the cursor position
 	symbol := s.findSymbolAtPosition(doc, params.Position)
 	if symbol == nil {
 		return reply(ctx, nil, nil)
 	}
 
-	// Find all references to this symbol (includes declaration)
-	locations := s.findAllReferences(doc, symbol.Name, symbol.Kind)
-
-	// Add the declaration location if we have it
-	if symbol.Line > 0 {
-		// Column is 1-based in AST, LSP expects 0-based
-		defCol := uint32(symbol.Column - 1)
-		if symbol.Column == 0 {
-			defCol = 0
-		}
-		declLocation := protocol.Location{
-			URI: params.TextDocument.URI,
-			Range: protocol.Range{
-				Start: protocol.Position{Line: uint32(symbol.Line - 1), Character: defCol},
-				End:   protocol.Position{Line: uint32(symbol.Line - 1), Character: defCol + uint32(len(symbol.Name))},
-			},
-		}
-		locations = append(locations, declLocation)
-	}
+	// Find all references to this symbol across the current document and
+	// same-program files (includes declaration).
+	locations := s.findAllReferencesForSymbol(doc, symbol, params.Position)
 
 	// Deduplicate locations
 	seen := make(map[string]bool)
@@ -119,21 +111,16 @@ func (s *Server) handleRename(ctx context.Context, reply jsonrpc2.Replier, req j
 		})
 	}
 
-	// Sort edits from end to start for each URI
-	for uri := range changes {
-		edits := changes[uri]
-		// Sort in reverse order (from end of file to start)
-		for i := 0; i < len(edits)-1; i++ {
-			for j := i + 1; j < len(edits); j++ {
-				// If edit j comes after edit i in the file, swap them
-				if edits[j].Range.Start.Line > edits[i].Range.Start.Line ||
-					(edits[j].Range.Start.Line == edits[i].Range.Start.Line &&
-						edits[j].Range.Start.Character > edits[i].Range.Start.Character) {
-					edits[i], edits[j] = edits[j], edits[i]
-				}
+	// Sort edits from end to start for each URI.
+	for docURI := range changes {
+		edits := changes[docURI]
+		sort.Slice(edits, func(i, j int) bool {
+			if edits[i].Range.Start.Line != edits[j].Range.Start.Line {
+				return edits[i].Range.Start.Line > edits[j].Range.Start.Line
 			}
-		}
-		changes[uri] = edits
+			return edits[i].Range.Start.Character > edits[j].Range.Start.Character
+		})
+		changes[docURI] = edits
 	}
 
 	result := protocol.WorkspaceEdit{
@@ -147,7 +134,7 @@ func (s *Server) handleRename(ctx context.Context, reply jsonrpc2.Replier, req j
 func (s *Server) handleReferences(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) error {
 	var params protocol.ReferenceParams
 	if err := json.Unmarshal(req.Params(), &params); err != nil {
-		debugLog.Printf("Failed to unmarshal params in rename_references.go: %v", err)
+		debugf("Failed to unmarshal params in rename_references.go: %v", err)
 		return reply(ctx, nil, nil)
 	}
 
@@ -156,33 +143,44 @@ func (s *Server) handleReferences(ctx context.Context, reply jsonrpc2.Replier, r
 		return reply(ctx, []protocol.Location{}, nil)
 	}
 
+	baseReply := reply
+	reply = func(ctx context.Context, result interface{}, err error) error {
+		s.localizeNavigationResult(result)
+		return baseReply(ctx, result, err)
+	}
+
 	// Find the symbol at the cursor position
 	symbol := s.findSymbolAtPosition(doc, params.Position)
 	if symbol == nil {
 		return reply(ctx, []protocol.Location{}, nil)
 	}
 
-	// Find all references
-	locations := s.findAllReferences(doc, symbol.Name, symbol.Kind)
+	// Find all references across the document and its package files.
+	locations := s.findAllReferencesForSymbol(doc, symbol, params.Position)
 
-	// Include declaration if requested
-	if params.Context.IncludeDeclaration && symbol.Line > 0 {
-		// Column is 1-based in AST, LSP expects 0-based
-		defCol := uint32(symbol.Column - 1)
-		if symbol.Column == 0 {
-			defCol = 0
+	if !params.Context.IncludeDeclaration {
+		if target, ok := identityForRequest(doc, symbol, params.Position); ok {
+			filtered := locations[:0]
+			for _, location := range locations {
+				if location.URI == protocol.URI(target.URI) && int(location.Range.Start.Line) == target.Line-1 {
+					continue
+				}
+				filtered = append(filtered, location)
+			}
+			locations = filtered
 		}
-		declLocation := protocol.Location{
-			URI: params.TextDocument.URI,
-			Range: protocol.Range{
-				Start: protocol.Position{Line: uint32(symbol.Line - 1), Character: defCol},
-				End:   protocol.Position{Line: uint32(symbol.Line - 1), Character: defCol + uint32(len(symbol.Name))},
-			},
-		}
-		locations = append([]protocol.Location{declLocation}, locations...)
 	}
 
-	return reply(ctx, locations, nil)
+	seen := make(map[string]bool)
+	unique := make([]protocol.Location, 0, len(locations))
+	for _, loc := range locations {
+		key := fmt.Sprintf("%s:%d:%d", loc.URI, loc.Range.Start.Line, loc.Range.Start.Character)
+		if !seen[key] {
+			seen[key] = true
+			unique = append(unique, loc)
+		}
+	}
+	return reply(ctx, unique, nil)
 }
 
 // findSymbolAtPosition finds the symbol at a given cursor position
@@ -200,6 +198,7 @@ func (s *Server) findSymbolAtPosition(doc *Document, pos protocol.Position) *Sym
 	}
 
 	lineText := doc.Lines[pos.Line]
+	pos.Character = uint32(lspCharacterToByte(lineText, int(pos.Character), doc.PositionEncoding))
 	if int(pos.Character) >= len(lineText) {
 		return nil
 	}
@@ -224,8 +223,44 @@ func (s *Server) findSymbolAtPosition(doc *Document, pos protocol.Position) *Sym
 
 	word := lineText[start:end]
 
-	// Search in symbol table
-	return doc.SymbolTable.LookupAtPosition(word, line, col)
+	// Search the current file first, then program-wide declarations.
+	if sym := doc.SymbolTable.LookupAtPosition(word, line, col); sym != nil {
+		return sym
+	}
+	_, sym := findDefinitionTarget(doc, word, line, col)
+	return sym
+}
+
+// findAllReferencesInPackage includes other files resolved from the same
+// program directory. The LSP may not have them open as documents, so their
+// cached PackageFile AST/content is used directly.
+func (s *Server) findAllReferencesInPackage(doc *Document, name string, kind SymbolKind) []protocol.Location {
+	if doc == nil {
+		return nil
+	}
+	locations := s.findAllReferences(doc, name, kind)
+	for uri, pf := range doc.PackageFiles {
+		if pf == nil || pf.AST == nil || uri == doc.URI {
+			continue
+		}
+		mirror := &Document{
+			URI:     uri,
+			Content: pf.Content,
+			Lines:   strings.Split(pf.Content, "\n"),
+			AST:     pf.AST,
+		}
+		locations = append(locations, s.findAllReferences(mirror, name, kind)...)
+	}
+	sort.Slice(locations, func(i, j int) bool {
+		if locations[i].URI != locations[j].URI {
+			return locations[i].URI < locations[j].URI
+		}
+		if locations[i].Range.Start.Line != locations[j].Range.Start.Line {
+			return locations[i].Range.Start.Line < locations[j].Range.Start.Line
+		}
+		return locations[i].Range.Start.Character < locations[j].Range.Start.Character
+	})
+	return locations
 }
 
 // findAllReferences finds all references to a symbol in the document
@@ -238,9 +273,9 @@ func (s *Server) findAllReferences(doc *Document, name string, kind SymbolKind) 
 	searchedLines := make(map[int]bool)
 
 	// Walk the AST to find all uses of the symbol
-	var walk func(*ahoy.ASTNode)
-	walk = func(node *ahoy.ASTNode) {
-		if node == nil {
+	var walk func(*ahoy.ASTNode, int)
+	walk = func(node *ahoy.ASTNode, depth int) {
+		if node == nil || depth > maxASTDepth {
 			return
 		}
 
@@ -250,6 +285,14 @@ func (s *Server) findAllReferences(doc *Document, name string, kind SymbolKind) 
 		switch node.Type {
 		case ahoy.NODE_IDENTIFIER:
 			// Variable/function references
+			if node.Value == name {
+				shouldAdd = true
+			}
+
+		case ahoy.NODE_CALL, ahoy.NODE_SPAWN:
+			// Direct calls are not NODE_IDENTIFIER nodes, so rename/references
+			// previously missed every function use while finding only its
+			// declaration.
 			if node.Value == name {
 				shouldAdd = true
 			}
@@ -353,11 +396,11 @@ func (s *Server) findAllReferences(doc *Document, name string, kind SymbolKind) 
 
 		// Recurse into children
 		for _, child := range node.Children {
-			walk(child)
+			walk(child, depth+1)
 		}
 	}
 
-	walk(doc.AST)
+	walk(doc.AST, 0)
 	return locations
 }
 
@@ -370,7 +413,7 @@ func isIdentifierCharRename(r rune) bool {
 func (s *Server) handleTypeDefinition(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) error {
 	var params protocol.TypeDefinitionParams
 	if err := json.Unmarshal(req.Params(), &params); err != nil {
-		debugLog.Printf("Failed to unmarshal params in rename_references.go: %v", err)
+		debugf("Failed to unmarshal params in rename_references.go: %v", err)
 		return reply(ctx, nil, nil)
 	}
 
@@ -378,24 +421,29 @@ func (s *Server) handleTypeDefinition(ctx context.Context, reply jsonrpc2.Replie
 	if doc == nil || doc.AST == nil {
 		return reply(ctx, nil, nil)
 	}
-
+	baseReply := reply
+	reply = func(ctx context.Context, result interface{}, err error) error {
+		s.localizeNavigationResult(result)
+		return baseReply(ctx, result, err)
+	}
 	// Find the symbol at the cursor position
 	symbol := s.findSymbolAtPosition(doc, params.Position)
 	if symbol == nil {
 		return reply(ctx, nil, nil)
 	}
 
-	// If the symbol has a type, try to find that type's definition
+	// If the symbol has a type, resolve the named type through the whole
+	// program graph (including pointers and container element types).
 	if symbol.Type != "" {
-		typeSymbol := doc.SymbolTable.Lookup(symbol.Type)
+		typeName := namedTypeFrom(symbol.Type)
+		targetURI, typeSymbol := findDefinitionTarget(doc, typeName, int(params.Position.Line)+1, int(params.Position.Character))
 		if typeSymbol != nil && typeSymbol.Line > 0 {
-			// Column is 1-based in AST, LSP expects 0-based
 			defCol := uint32(typeSymbol.Column - 1)
 			if typeSymbol.Column == 0 {
 				defCol = 0
 			}
 			location := protocol.Location{
-				URI: params.TextDocument.URI,
+				URI: protocol.URI(targetURI),
 				Range: protocol.Range{
 					Start: protocol.Position{Line: uint32(typeSymbol.Line - 1), Character: defCol},
 					End:   protocol.Position{Line: uint32(typeSymbol.Line - 1), Character: defCol + uint32(len(typeSymbol.Name))},
@@ -406,6 +454,27 @@ func (s *Server) handleTypeDefinition(ctx context.Context, reply jsonrpc2.Replie
 	}
 
 	return reply(ctx, nil, nil)
+}
+
+func namedTypeFrom(typeName string) string {
+	typeName = strings.TrimSpace(typeName)
+	typeName = strings.TrimPrefix(typeName, "struct:")
+	typeName = strings.TrimSpace(strings.TrimPrefix(typeName, "const "))
+	for strings.HasSuffix(typeName, "*") {
+		typeName = strings.TrimSpace(strings.TrimSuffix(typeName, "*"))
+	}
+	for _, prefix := range []string{"array[", "array<", "buffer[", "dict[", "dict<"} {
+		if strings.HasPrefix(typeName, prefix) {
+			inner := strings.TrimSpace(typeName[len(prefix):])
+			inner = strings.TrimSuffix(inner, "]")
+			inner = strings.TrimSuffix(inner, ">")
+			if comma := strings.LastIndex(inner, ","); comma >= 0 {
+				inner = inner[comma+1:]
+			}
+			return namedTypeFrom(inner)
+		}
+	}
+	return normalizeTypeKey(typeName)
 }
 
 // handleDeclaration navigates to the declaration (same as definition for now)
@@ -419,7 +488,7 @@ func (s *Server) handleDeclaration(ctx context.Context, reply jsonrpc2.Replier, 
 func (s *Server) handleFormatting(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) error {
 	var params protocol.DocumentFormattingParams
 	if err := json.Unmarshal(req.Params(), &params); err != nil {
-		debugLog.Printf("Failed to unmarshal params in rename_references.go: %v", err)
+		debugf("Failed to unmarshal params in rename_references.go: %v", err)
 		return reply(ctx, nil, nil)
 	}
 
@@ -431,6 +500,11 @@ func (s *Server) handleFormatting(ctx context.Context, reply jsonrpc2.Replier, r
 	// Use the shared formatter implementation (ahoy.FormatSource) so the LSP
 	// and `ahoy-bin -format` produce identical output.
 	edits := formattingEdits(doc.Content)
-	debugLog.Printf("Format requested: %d edit(s)", len(edits))
+	for i := range edits {
+		if int(edits[i].Range.End.Line) < len(doc.Lines) {
+			edits[i].Range.End.Character = uint32(byteOffsetToLSPCharacter(doc.Lines[edits[i].Range.End.Line], int(edits[i].Range.End.Character), doc.PositionEncoding))
+		}
+	}
+	debugf("Format requested: %d edit(s)", len(edits))
 	return reply(ctx, edits, nil)
 }

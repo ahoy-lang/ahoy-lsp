@@ -19,19 +19,21 @@ func getSymbolTable(doc *Document) *SymbolTable {
 	return doc.SymbolTable
 }
 
-// collectDiagnostics runs every semantic check for a document and returns the
-// diagnostics an editor should see. It is separate from publishing so tests
-// can exercise the exact set of checks Zed runs.
-func collectDiagnostics(doc *Document) []protocol.Diagnostic {
+// diagnosticsFromParseErrors converts tokenizer/parser/checker diagnostics into
+// protocol ranges. It is shared by the immediate syntax pass and full lint.
+func diagnosticsFromParseErrors(doc *Document) []protocol.Diagnostic {
 	diagnostics := []protocol.Diagnostic{}
-
-	// Include the compiler's own diagnostics (pkg checker: move/dupe/own/try/div/method).
-	// doc.Errors holds full ParseLint results after revalidateWithProgramNames,
-	// so Zed sees exactly what `ahoy -lint` reports (warnings as hints, errors as errors).
+	if doc == nil {
+		return diagnostics
+	}
 	for _, e := range doc.Errors {
 		sev := protocol.DiagnosticSeverityError
 		if e.IsWarning() {
 			sev = protocol.DiagnosticSeverityWarning
+		}
+		line0 := e.Line - 1
+		if line0 < 0 {
+			line0 = 0
 		}
 		startCol := e.Column - 1
 		if startCol < 0 {
@@ -47,14 +49,22 @@ func collectDiagnostics(doc *Document) []protocol.Diagnostic {
 		}
 		diagnostics = append(diagnostics, protocol.Diagnostic{
 			Range: protocol.Range{
-				Start: protocol.Position{Line: uint32(e.Line - 1), Character: uint32(startCol)},
-				End:   protocol.Position{Line: uint32(e.Line - 1), Character: endCol},
+				Start: protocol.Position{Line: uint32(line0), Character: uint32(startCol)},
+				End:   protocol.Position{Line: uint32(line0), Character: endCol},
 			},
 			Severity: sev,
 			Source:   "ahoy",
 			Message:  e.Message,
 		})
 	}
+	return diagnostics
+}
+
+// collectDiagnostics runs every semantic check for a document and returns the
+// diagnostics an editor should see. It is separate from publishing so tests
+// can exercise the exact set of checks Zed runs.
+func collectDiagnostics(doc *Document) []protocol.Diagnostic {
+	diagnostics := diagnosticsFromParseErrors(doc)
 
 	// Check for program declaration position
 	if doc.AST != nil {
@@ -88,21 +98,9 @@ func collectDiagnostics(doc *Document) []protocol.Diagnostic {
 			enumNameDiags := checkEnumNameDuplicates(doc)
 			diagnostics = append(diagnostics, enumNameDiags...)
 
-			// Check undefined function calls
-			undefinedFuncDiags := checkUndefinedFunctions(doc)
-			diagnostics = append(diagnostics, undefinedFuncDiags...)
-
-			// Check undeclared identifiers (variables, constants, enums)
-			undeclaredDiags := checkUndeclaredIdentifiers(doc)
-			diagnostics = append(diagnostics, undeclaredDiags...)
-
-			// Check function call argument counts
-			argCountDiags := checkFunctionCallArgumentCounts(doc)
-			diagnostics = append(diagnostics, argCountDiags...)
-
-			// Check function call argument types
-			argTypeDiags := checkFunctionCallArgumentTypes(doc)
-			diagnostics = append(diagnostics, argTypeDiags...)
+			// Undefined-name and argument diagnostics come from the shared ahoy
+			// lint pass; duplicating them here repeated whole-AST walks and typo
+			// suggestion scans on every edit.
 			// Check defer free + return conflicts
 			deferReturnDiags := checkDeferFreeReturns(doc)
 			diagnostics = append(diagnostics, deferReturnDiags...)
@@ -130,12 +128,6 @@ func collectDiagnostics(doc *Document) []protocol.Diagnostic {
 			// Check for type typos
 			typeTypoDiags := checkTypeTypos(doc)
 			diagnostics = append(diagnostics, typeTypoDiags...)
-
-			// (checkFunctionCallArgumentTypes disabled: best-effort inference
-			// produces false positives on C/raylib types and case differences;
-			// the compiler does not enforce argument types, so these are noise.
-			// It was previously called twice per edit - once for real and once
-			// discarded - doubling the cost on large files.)
 
 			// Check for duplicate function definitions across package files
 			duplicateFuncDiags := checkDuplicateFunctionDefinitions(doc)
@@ -225,14 +217,38 @@ func capPublishedDiagnostics(diagnostics []protocol.Diagnostic) []protocol.Diagn
 const maxPublishedDiagnostics = 150
 
 func (s *Server) publishDiagnostics(ctx context.Context, doc *Document) {
-	// Send diagnostics to the editor
-	params := protocol.PublishDiagnosticsParams{
-		URI:         doc.URI,
-		Diagnostics: collectDiagnostics(doc),
-	}
+	s.publishDiagnosticList(ctx, doc, collectDiagnostics(doc))
+}
 
-	// Notify the client (no reply expected)
-	s.conn.Notify(ctx, protocol.MethodTextDocumentPublishDiagnostics, params)
+func (s *Server) publishDiagnosticList(ctx context.Context, doc *Document, diagnostics []protocol.Diagnostic) {
+	if doc == nil || s.conn == nil {
+		return
+	}
+	diagnostics = capPublishedDiagnostics(diagnostics)
+	params := protocol.PublishDiagnosticsParams{URI: doc.URI, Diagnostics: diagnostics}
+	if doc.Version >= 0 {
+		params.Version = uint32(doc.Version)
+	}
+	for i := range params.Diagnostics {
+		localizeDiagnosticRange(&params.Diagnostics[i], doc)
+	}
+	_ = s.conn.Notify(ctx, protocol.MethodTextDocumentPublishDiagnostics, params)
+}
+
+func localizeDiagnosticRange(diagnostic *protocol.Diagnostic, doc *Document) {
+	if diagnostic == nil || doc == nil {
+		return
+	}
+	localizePosition := func(position *protocol.Position) {
+		if int(position.Line) >= len(doc.Lines) {
+			position.Line = 0
+			position.Character = 0
+			return
+		}
+		position.Character = uint32(byteOffsetToLSPCharacter(doc.Lines[position.Line], int(position.Character), doc.PositionEncoding))
+	}
+	localizePosition(&diagnostic.Range.Start)
+	localizePosition(&diagnostic.Range.End)
 }
 
 // checkProgramDeclarationPosition checks if program declaration is on the first line
@@ -1161,46 +1177,34 @@ func levenshteinDistance(s1, s2 string) int {
 	if len(s2) == 0 {
 		return len(s1)
 	}
-
-	// Create matrix
-	matrix := make([][]int, len(s1)+1)
-	for i := range matrix {
-		matrix[i] = make([]int, len(s2)+1)
+	// Keep the row on the shorter string to bound scratch memory.
+	if len(s1) < len(s2) {
+		s1, s2 = s2, s1
 	}
-
-	// Initialize first row and column
-	for i := 0; i <= len(s1); i++ {
-		matrix[i][0] = i
+	previous := make([]int, len(s2)+1)
+	current := make([]int, len(s2)+1)
+	for j := range previous {
+		previous[j] = j
 	}
-	for j := 0; j <= len(s2); j++ {
-		matrix[0][j] = j
-	}
-
-	// Fill matrix
 	for i := 1; i <= len(s1); i++ {
+		current[0] = i
 		for j := 1; j <= len(s2); j++ {
 			cost := 0
 			if s1[i-1] != s2[j-1] {
 				cost = 1
 			}
-
-			deletion := matrix[i-1][j] + 1
-			insertion := matrix[i][j-1] + 1
-			substitution := matrix[i-1][j-1] + cost
-
-			min := deletion
-			if insertion < min {
-				min = insertion
+			value := previous[j] + 1
+			if insertion := current[j-1] + 1; insertion < value {
+				value = insertion
 			}
-			if substitution < min {
-				min = substitution
+			if substitution := previous[j-1] + cost; substitution < value {
+				value = substitution
 			}
-
-			matrix[i][j] = min
+			current[j] = value
 		}
+		previous, current = current, previous
 	}
-
-	return matrix[len(s1)][len(s2)]
+	return previous[len(s2)]
 }
 
 // builtinFunctions is a list of all built-in functions in Ahoy
@@ -1312,17 +1316,11 @@ func checkUndefinedFunctions(doc *Document) []protocol.Diagnostic {
 		}
 	}
 
-	// Add C header functions (global imports - snake_case names). Cache the
-	// converted names: the per-call check below must not run PascalToSnake over
-	// every C function again for every call expression.
-	var cFunctionNames map[string]bool
-	if doc.CHeaderGlobal != nil {
-		cFunctionNames = make(map[string]bool, len(doc.CHeaderGlobal.Functions))
-		for funcName := range doc.CHeaderGlobal.Functions {
-			snakeName := ahoy.PascalToSnake(funcName)
-			cFunctionNames[snakeName] = true
-			availableFuncs = append(availableFuncs, snakeName)
-		}
+	// C names are converted once per immutable document snapshot, not once
+	// per diagnostics pass.
+	cFunctionNames := doc.cHeaderFunctionIndex()
+	for funcName := range cFunctionNames {
+		availableFuncs = append(availableFuncs, funcName)
 	}
 
 	// Walk the AST looking for function calls
@@ -1624,51 +1622,9 @@ func checkUndeclaredIdentifiers(doc *Document) []protocol.Diagnostic {
 				}
 			}
 
-			// If not found in symbol table, check C header enums/defines
-			if sym == nil {
-				// Check C header enums and defines
-				foundInCHeader := false
-				if doc.CHeaderGlobal != nil {
-					// Check if it's an enum VALUE (not enum name)
-					for _, enum := range doc.CHeaderGlobal.Enums {
-						if _, ok := enum.Values[identifierName]; ok {
-							foundInCHeader = true
-							break
-						}
-					}
-					// Check defines
-					if !foundInCHeader {
-						if _, ok := doc.CHeaderGlobal.Defines[identifierName]; ok {
-							foundInCHeader = true
-						}
-					}
-				}
-
-				// Also check namespaced headers
-				if !foundInCHeader {
-					for _, headerInfo := range doc.CHeaders {
-						// Check enum values
-						for _, enum := range headerInfo.Enums {
-							if _, ok := enum.Values[identifierName]; ok {
-								foundInCHeader = true
-								break
-							}
-						}
-						if foundInCHeader {
-							break
-						}
-						// Check defines
-						if _, ok := headerInfo.Defines[identifierName]; ok {
-							foundInCHeader = true
-							break
-						}
-					}
-				}
-
-				if foundInCHeader {
-					// Found in C headers, no error
-					sym = &Symbol{Name: identifierName, Kind: SymbolKindCEnum}
-				}
+			// If not found in the Ahoy tables, check the prebuilt C symbol index.
+			if sym == nil && doc.cHeaderSymbolIndex()[identifierName] {
+				sym = &Symbol{Name: identifierName, Kind: SymbolKindCEnum}
 			}
 
 			if sym == nil {

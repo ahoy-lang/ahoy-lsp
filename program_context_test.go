@@ -112,7 +112,7 @@ func TestPackageContextFollowsImports(t *testing.T) {
 import "./engine"
 import "./lib.ahoy"
 
-@ main :: || void:
+@ main || void do
 	a: engine_fn(1)
 	b: nested_fn(2)
 	c: lib_fn()
@@ -121,25 +121,25 @@ $
 `
 	engineSrc := `program engine
 
-@ engine_fn |x:int| int:
+@ engine_fn |x:int| int do
 	return nested_fn(x)
 $
 `
 	nestedSrc := `program engine
 
-@ nested_fn |x:int| int:
+@ nested_fn |x:int| int do
 	return x + 1
 $
 `
 	libSrc := `? headerless library
 
-@ lib_fn ::|| int:
+@ lib_fn || int do
 	return 7
 $
 `
 	otherSrc := `program unrelated
 
-@ unrelated_fn ::|| int:
+@ unrelated_fn || int do
 	return 99
 $
 `
@@ -200,20 +200,20 @@ func TestPackageContextFollowsNestedImports(t *testing.T) {
 		filepath.Join(dir, "main.ahoy"): `program p
 import "./engine"
 
-@ main :: || void:
+@ main || void do
 	print(deep_fn(3))
 $
 `,
 		filepath.Join(engineDir, "engine.ahoy"): `program engine
 import "./nested/sub.ahoy"
 
-@ engine_fn |x:int| int:
+@ engine_fn |x:int| int do
 	return deep_fn(x)
 $
 `,
 		filepath.Join(nestedDir, "sub.ahoy"): `? headerless helper
 
-@ deep_fn |x:int| int:
+@ deep_fn |x:int| int do
 	return x * 2
 $
 `,
@@ -237,10 +237,27 @@ $
 // run the semantic checks even when there are no imports or siblings to supply
 // names. Returning early there would leave a single-file program with syntax
 // diagnostics only.
+func TestProgramContextCacheReplacesGeneration(t *testing.T) {
+	libURI := uri.URI("file:///tmp/cache-lib.ahoy")
+	firstAST, _ := ahoy.ParseSyntaxWithPath(ahoy.Tokenize("@ first || do\n$\n"), "/tmp/cache-lib.ahoy")
+	secondAST, _ := ahoy.ParseSyntaxWithPath(ahoy.Tokenize("@ second || do\n$\n"), "/tmp/cache-lib.ahoy")
+	s := NewServer(&stubConn{done: make(chan struct{})})
+	doc := &Document{PackageFiles: map[uri.URI]*PackageFile{libURI: {URI: libURI, AST: firstAST}}}
+	first := s.programContextFor(doc)
+	doc.PackageFiles[libURI].AST = secondAST
+	second := s.programContextFor(doc)
+	if first == second || len(s.programIndexCache) != 1 {
+		t.Fatalf("old package generation was retained: first=%p second=%p entries=%d", first, second, len(s.programIndexCache))
+	}
+	if second.files[libURI] != secondAST {
+		t.Fatal("replacement index does not reference the new AST")
+	}
+}
+
 func TestRevalidateRunsWithoutPackageFiles(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "single.ahoy")
-	src := "program p\n\n@ main :: || void:\n\tx: missing_fn()\n$\n"
+	src := "program p\n\n@ main :: || void do\n\tx: missing_fn()\n$\n"
 	if err := os.WriteFile(path, []byte(src), 0644); err != nil {
 		t.Fatal(err)
 	}

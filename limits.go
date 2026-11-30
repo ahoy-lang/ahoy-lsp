@@ -45,8 +45,7 @@ const (
 
 // Timeouts and polling intervals used by the server lifecycle.
 const (
-	requestTimeout        = 5 * time.Second
-	memoryMonitorInterval = 10 * time.Second
+	requestTimeout = 5 * time.Second
 )
 
 // inferReturnMaxPasses caps fixed-point inference for `infer` return types.

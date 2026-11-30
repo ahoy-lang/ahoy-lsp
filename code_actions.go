@@ -3,9 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"strings"
-	"time"
 
 	"ahoy"
 
@@ -14,89 +12,33 @@ import (
 )
 
 func (s *Server) handleCodeAction(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) error {
-	// Add timeout to prevent hanging
-	timeoutCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-
-	// Use channel to handle timeout
-	done := make(chan struct{})
-	var result []protocol.CodeAction
-	var handleErr error
-
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				debugLog.Printf("PANIC in handleCodeAction: %v", r)
-				handleErr = fmt.Errorf("code action panic: %v", r)
-			}
-			close(done)
-		}()
-
-		var params protocol.CodeActionParams
-		if err := json.Unmarshal(req.Params(), &params); err != nil {
-			handleErr = err
-			return
-		}
-
-		doc := s.getDocument(params.TextDocument.URI)
-		if doc == nil {
-			result = []protocol.CodeAction{}
-			return
-		}
-
-		// Quick validation
-		if doc.SymbolTable == nil || doc.Content == "" {
-			result = []protocol.CodeAction{}
-			return
-		}
-
-		actions := []protocol.CodeAction{}
-
-		// Limit number of diagnostics processed to prevent timeouts
-		maxDiagnostics := 5
-		diagCount := 0
-
-		// Get diagnostics in the range
-		for _, diagnostic := range params.Context.Diagnostics {
-			if diagCount >= maxDiagnostics {
-				break
-			}
-			diagCount++
-
-			// Generate fixes based on the error message (with limits)
-			fixes := generateQuickFixes(doc, diagnostic)
-			actions = append(actions, fixes...)
-
-			// Limit total actions to prevent memory issues
-			if len(actions) >= 10 {
-				break
-			}
-		}
-
-		// Add general code actions based on context (only if not too many already)
-		if len(actions) < 8 {
-			contextActions := generateContextActions(doc, params.Range)
-			actions = append(actions, contextActions...)
-		}
-
-		// Final limit on actions
-		if len(actions) > 15 {
-			actions = actions[:15]
-		}
-
-		result = actions
-	}()
-
-	select {
-	case <-timeoutCtx.Done():
-		debugLog.Printf("Code action request timed out")
-		return reply(ctx, []protocol.CodeAction{}, nil)
-	case <-done:
-		if handleErr != nil {
-			return reply(ctx, []protocol.CodeAction{}, nil)
-		}
-		return reply(ctx, result, nil)
+	baseReply := reply
+	reply = func(ctx context.Context, result interface{}, err error) error {
+		s.localizeNavigationResult(result)
+		return baseReply(ctx, result, err)
 	}
+	var params protocol.CodeActionParams
+	if err := json.Unmarshal(req.Params(), &params); err != nil {
+		return reply(ctx, []protocol.CodeAction{}, nil)
+	}
+	doc := s.getDocument(params.TextDocument.URI)
+	if doc == nil || doc.SymbolTable == nil || doc.Content == "" {
+		return reply(ctx, []protocol.CodeAction{}, nil)
+	}
+	actions := []protocol.CodeAction{}
+	for i, diagnostic := range params.Context.Diagnostics {
+		if i >= 5 || len(actions) >= 10 || ctx.Err() != nil {
+			break
+		}
+		actions = append(actions, generateQuickFixes(doc, diagnostic)...)
+	}
+	if len(actions) < 8 && ctx.Err() == nil {
+		actions = append(actions, generateContextActions(doc, params.Range)...)
+	}
+	if len(actions) > 15 {
+		actions = actions[:15]
+	}
+	return reply(ctx, actions, nil)
 }
 
 func generateQuickFixes(doc *Document, diagnostic protocol.Diagnostic) []protocol.CodeAction {

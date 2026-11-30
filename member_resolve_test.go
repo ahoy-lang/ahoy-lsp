@@ -40,7 +40,7 @@ $
 `
 
 const memberMainSrc = `program p
-@ play |a:Assets, fr:Node, fresh:array[Node]| void:
+@ play |a:Assets, fr:Node, fresh:array[Node]| void do
 	guard a.play_scene_path is not "" else return $
 	if fr.phys.anchor_y > 0.0 then
 		print(fr.phys.label)
@@ -154,7 +154,7 @@ func TestReceiverExprBeforeWalksChains(t *testing.T) {
 func TestApplyTextChangeKeepsASTAndUpdatesLines(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "ed.ahoy")
-	src := "program p\n@ main ||:\n\tx: 1\n$\n"
+	src := "program p\n@ main || do\n\tx: 1\n$\n"
 	if err := os.WriteFile(path, []byte(src), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +169,7 @@ func TestApplyTextChangeKeepsASTAndUpdatesLines(t *testing.T) {
 	s := NewServer(&stubConn{done: make(chan struct{})})
 	s.documents[docURI] = doc
 
-	newText := "program p\n@ main ||:\n\tmath.\n$\n"
+	newText := "program p\n@ main || do\n\tmath.\n$\n"
 	s.applyTextChange(docURI, newText, 2)
 
 	got := s.documents[docURI]

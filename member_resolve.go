@@ -71,6 +71,14 @@ func normalizeTypeKey(t string) string {
 	return ahoy.NormalizeReceiverType(t)
 }
 
+func (doc *Document) memberResolverSnapshot() *memberResolver {
+	if doc == nil {
+		return newMemberResolver(nil)
+	}
+	doc.memberOnce.Do(func() { doc.memberIndex = newMemberResolver(doc) })
+	return doc.memberIndex
+}
+
 func newMemberResolver(doc *Document) *memberResolver {
 	r := &memberResolver{
 		doc:     doc,
@@ -739,10 +747,10 @@ func (r *memberResolver) callResult(name string) string {
 		return "bool"
 	}
 	loadStdlib()
-	if m, ok := stdlibMethods["builtin."+name]; ok && m.ReturnType != "" {
+	if m, ok := stdlibMethod("builtin." + name); ok && m.ReturnType != "" {
 		return m.ReturnType
 	}
-	if m, ok := stdlibMethods[name]; ok && m.ReturnType != "" {
+	if m, ok := stdlibMethod(name); ok && m.ReturnType != "" {
 		return m.ReturnType
 	}
 	return ""
@@ -766,7 +774,7 @@ func builtinMethodReturn(recvType, methodName string) (string, bool) {
 		return "", false
 	}
 	loadStdlib()
-	if m, ok := stdlibMethods[category+"."+methodName]; ok && m.ReturnType != "" {
+	if m, ok := stdlibMethod(category + "." + methodName); ok && m.ReturnType != "" {
 		return m.ReturnType, true
 	}
 	switch category {

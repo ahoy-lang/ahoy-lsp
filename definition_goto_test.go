@@ -21,12 +21,12 @@ struct Renderer:
 $
 `
 	methodsSrc := `program p
-@ (r Renderer) shout |text:string| string:
+@ (r Renderer) shout |text:string| string do
 	return text
 $
 `
 	mainSrc := `program p
-@ main || void:
+@ main || void do
 	r: Renderer = Renderer{clear: &c1, name: "h"}
 	a: r.clear(1)
 	b: r.shout("hi")
@@ -34,7 +34,7 @@ $
 	print(b)
 $
 
-@ c1 |x:int| int:
+@ c1 |x:int| int do
 	return x
 $
 `
@@ -90,12 +90,12 @@ func TestGotoPrefersCurrentFileLocal(t *testing.T) {
 	dir := t.TempDir()
 
 	otherSrc := `program p
-@ button_fit_w |r:int, cur:int| int:
+@ button_fit_w |r:int, cur:int| int do
 	return cur
 $
 `
 	mainSrc := `program p
-@ main || void:
+@ main || void do
 	items: [1, 2, 3]
 	cur: items[0]
 	print(cur)
@@ -137,10 +137,10 @@ func TestGotoSameFileDifferentFunction(t *testing.T) {
 	dir := t.TempDir()
 
 	mainSrc := `program p
-@ button_fit_w |r:int, cur:int| int:
+@ button_fit_w |r:int, cur:int| int do
 	return cur
 $
-@ draw_sensor_node |nodes:int, id:int| void:
+@ draw_sensor_node |nodes:int, id:int| void do
 	cur: nodes
 	print(cur)
 	print(cur)
@@ -177,13 +177,13 @@ func TestGotoSameFileGuardEarlyReturn(t *testing.T) {
 	dir := t.TempDir()
 
 	mainSrc := `program p
-@ editor_convert_scene |src:string| void:
+@ editor_convert_scene |src:string| void do
 	dir: path_parent(src)
 	base: gi_base(src)
 	print(dir)
 	print(base)
 $
-@ editor_sprite_name |path:string| string:
+@ editor_sprite_name |path:string| string do
 	base: path_name(path)
 	parts: array[string] = base.split(".")
 	guard parts.length <= 0 else return parts[0] $
@@ -222,15 +222,15 @@ func TestGotoImportPathAndNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := map[string]string{
-		filepath.Join(dir, "lib.ahoy"):            "program p\n@ lib_fn || int:\n\treturn 1\n$\n",
+		filepath.Join(dir, "lib.ahoy"):            "program p\n@ lib_fn || int do\n\treturn 1\n$\n",
 		filepath.Join(dir, "raylib.h"):            "int rl_test(void);\n",
-		filepath.Join(dir, "engine", "core.ahoy"): "program p\n@ engine_fn || int:\n\treturn 1\n$\n",
+		filepath.Join(dir, "engine", "core.ahoy"): "program p\n@ engine_fn || int do\n\treturn 1\n$\n",
 		filepath.Join(dir, "main.ahoy"): `program p
 import "./lib.ahoy"
 import rl "./raylib.h"
 import "./engine"
 
-@ main || void:
+@ main || void do
 	print(lib_fn())
 	print(rl.rl_test())
 	print(engine_fn())

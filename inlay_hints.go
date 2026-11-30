@@ -32,7 +32,7 @@ const (
 func (s *Server) handleInlayHint(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) error {
 	var params InlayHintParams
 	if err := json.Unmarshal(req.Params(), &params); err != nil {
-		debugLog.Printf("Failed to unmarshal inlay hint params: %v", err)
+		debugf("Failed to unmarshal inlay hint params: %v", err)
 		return reply(ctx, nil, nil)
 	}
 
@@ -56,7 +56,7 @@ func (s *Server) handleInlayHint(ctx context.Context, reply jsonrpc2.Replier, re
 
 	for lineNum := startLine; lineNum <= endLine; lineNum++ {
 		line := doc.Lines[lineNum]
-		
+
 		// Find all $ characters on this line
 		for charPos, ch := range line {
 			if ch == '$' {
@@ -65,22 +65,22 @@ func (s *Server) handleInlayHint(ctx context.Context, reply jsonrpc2.Replier, re
 					startLineNum := int(blockStart.Range.Start.Line)
 					if startLineNum >= 0 && startLineNum < len(doc.Lines) {
 						startLineContent := strings.TrimSpace(doc.Lines[startLineNum])
-						
+
 						// Create inlay hint text
 						hintText := fmt.Sprintf(" %s (line %d)", startLineContent, startLineNum+1)
-						
+
 						// Add hint right after the $
 						hint := InlayHint{
 							Position: protocol.Position{
 								Line:      uint32(lineNum),
-								Character: uint32(charPos + 1),
+								Character: uint32(byteOffsetToLSPCharacter(line, charPos+1, doc.PositionEncoding)),
 							},
 							Label:        hintText,
 							Kind:         InlayHintKindType,
 							PaddingLeft:  false,
 							PaddingRight: false,
 						}
-						
+
 						hints = append(hints, hint)
 					}
 				}

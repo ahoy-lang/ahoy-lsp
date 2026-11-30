@@ -15,14 +15,14 @@ import (
 // variable assigned from a call must take the callee's explicit return type.
 const scopedProgram = `program hotdemo
 
-@ main :: || void:
+@ main || void do
 	frames: 0
 	x: 10
 	y: test(9)
 	print(x, y, frames)
 $
 
-@ test ::|n:int| int:
+@ test |n:int| int do
 	y, x : 29, "test"
 	print(x, y)
 	return 29
@@ -98,8 +98,8 @@ func TestVariableTypeUsesExplicitReturnType(t *testing.T) {
 // takes, and what TestLSPDiagnostics exercises.
 func TestPackageSymbolsResolveSiblingFunctions(t *testing.T) {
 	dir := t.TempDir()
-	mainSrc := "program example\n@ main :: || void:\n\tr: helper(1)\n\tprint(r)\n$\n"
-	helperSrc := "program example\n@ helper ::|a:int| int:\n\treturn a\n$\n"
+	mainSrc := "program example\n@ main :: || void do\n\tr: helper(1)\n\tprint(r)\n$\n"
+	helperSrc := "program example\n@ helper ::|a:int| int do\n\treturn a\n$\n"
 	mainPath := filepath.Join(dir, "program.ahoy")
 	if err := os.WriteFile(mainPath, []byte(mainSrc), 0644); err != nil {
 		t.Fatal(err)
@@ -146,11 +146,11 @@ func TestPackageSymbolsResolveSiblingFunctions(t *testing.T) {
 func TestMainConstantIsGlobal(t *testing.T) {
 	const src = `program p
 
-@ helper ::|| int:
+@ helper || int do
 	return OFFSET + 1
 $
 
-@ main :: || void:
+@ main || void do
 	OFFSET: int = 4
 	print|helper()
 $

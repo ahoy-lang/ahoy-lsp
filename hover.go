@@ -16,7 +16,7 @@ import (
 func (s *Server) handleHover(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) error {
 	var params protocol.HoverParams
 	if err := json.Unmarshal(req.Params(), &params); err != nil {
-		debugLog.Printf("Failed to unmarshal hover params: %v", err)
+		debugf("Failed to unmarshal hover params: %v", err)
 		return reply(ctx, nil, nil)
 	}
 
@@ -30,11 +30,11 @@ func (s *Server) handleHover(ctx context.Context, reply jsonrpc2.Replier, req js
 		return reply(ctx, nil, nil)
 	}
 
-	if int(params.Position.Line) < 0 || int(params.Position.Character) < 0 {
+	if int(params.Position.Line) < 0 || int(params.Position.Character) < 0 || int(params.Position.Line) >= len(doc.Lines) {
 		return reply(ctx, nil, nil)
 	}
-
-	hover := computeHover(doc, int(params.Position.Line), int(params.Position.Character))
+	character := lspCharacterToByte(doc.Lines[params.Position.Line], int(params.Position.Character), doc.PositionEncoding)
+	hover := computeHover(doc, int(params.Position.Line), character)
 	if hover == nil {
 		return reply(ctx, nil, nil)
 	}
@@ -73,9 +73,9 @@ func computeHover(doc *Document, line0, character int) *protocol.Hover {
 	if word == "" {
 		return nil
 	}
-	debugLog.Printf("Hover word: %s", word)
+	debugf("Hover word: %s", word)
 
-	resolver := newMemberResolver(doc)
+	resolver := doc.memberResolverSnapshot()
 
 	// Member access context: resolve the receiver expression, not just the
 	// identifier immediately before the dot. This makes a.play_scene_path,
@@ -236,9 +236,9 @@ func namespaceMemberHover(namespace, word string) string {
 	}
 	loadStdlib()
 	text := ""
-	if m, found := stdlibMethods["builtin."+word]; found {
+	if m, found := stdlibMethod("builtin." + word); found {
 		text = fmt.Sprintf("```ahoy\n%s.%s|%s| -> %s\n```\n\n", namespace, word, m.Params, m.ReturnType)
-	} else if m, found := stdlibMethods[canonical]; found {
+	} else if m, found := stdlibMethod(canonical); found {
 		text = fmt.Sprintf("```ahoy\n%s.%s|%s| -> %s\n```\n\n", namespace, word, m.Params, m.ReturnType)
 	} else {
 		text = fmt.Sprintf("```ahoy\n%s.%s(...)\n```\n\n", namespace, word)

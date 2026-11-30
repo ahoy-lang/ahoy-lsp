@@ -9,7 +9,7 @@ struct person:
 		height: int
 $
 
-@ main ||:
+@ main || do
 	? Test 1: Misspelled struct type
 	person1: peeson{name: "Alice", age: 30}
 	

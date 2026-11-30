@@ -57,7 +57,7 @@ func (c *stubConn) publishCount() int {
 func TestDebounceCoalescesRapidEdits(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "ed.ahoy")
-	if err := os.WriteFile(path, []byte("@ main ||:\n    print(\"v0\")\n$\n"), 0644); err != nil {
+	if err := os.WriteFile(path, []byte("@ main || do\n    print(\"v0\")\n$\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	docURI := uri.URI("file://" + path)
@@ -66,14 +66,14 @@ func TestDebounceCoalescesRapidEdits(t *testing.T) {
 	s := NewServer(stub)
 	s.documents[docURI] = &Document{
 		URI:     docURI,
-		Content: "@ main ||:\n    print(\"v0\")\n$\n",
-		Lines:   []string{"@ main ||:", "    print(\"v0\")", "$"},
+		Content: "@ main || do\n    print(\"v0\")\n$\n",
+		Lines:   []string{"@ main || do ", "    print(\"v0\")", "$"},
 		Version: 1,
 	}
 
-	v2 := "@ main ||:\n    print(\"v1\")\n$\n"
-	v3 := "@ main ||:\n    print(\"v2\")\n$\n"
-	v4 := "@ main ||:\n    print(\"v3\")\n$\n"
+	v2 := "@ main || do\n    print(\"v1\")\n$\n"
+	v3 := "@ main || do\n    print(\"v2\")\n$\n"
+	v4 := "@ main || do\n    print(\"v3\")\n$\n"
 	s.scheduleFullPass(docURI, v2, 2, 600*time.Millisecond)
 	s.scheduleFullPass(docURI, v3, 3, 600*time.Millisecond)
 	s.scheduleFullPass(docURI, v4, 4, 600*time.Millisecond)
@@ -107,6 +107,30 @@ func TestDebounceCoalescesRapidEdits(t *testing.T) {
 	s.mu.RUnlock()
 	if got != v4 {
 		t.Fatalf("published document is not the latest version")
+	}
+}
+
+func TestDidChangeOnlySchedulesEditedDocument(t *testing.T) {
+	changedURI := uri.URI("file:///tmp/changed.ahoy")
+	dependentURI := uri.URI("file:///tmp/dependent.ahoy")
+	changed := &Document{URI: changedURI, Content: "program p\n", Lines: []string{"program p", ""}, Version: 1, PositionEncoding: "utf-8"}
+	dependent := &Document{URI: dependentURI, Content: "program p\n", Lines: []string{"program p", ""}, Version: 1, PackageFiles: map[uri.URI]*PackageFile{changedURI: {URI: changedURI}}}
+	s := NewServer(&stubConn{done: make(chan struct{})})
+	s.documents[changedURI] = changed
+	s.documents[dependentURI] = dependent
+	req := reviewCall(t, protocol.MethodTextDocumentDidChange, map[string]interface{}{
+		"textDocument":   map[string]interface{}{"uri": string(changedURI), "version": 2},
+		"contentChanges": []interface{}{map[string]interface{}{"text": "program p\n? edit\n"}},
+	})
+	if err := s.handleDidChange(context.Background(), func(context.Context, interface{}, error) error { return nil }, req); err != nil {
+		t.Fatal(err)
+	}
+	s.debounceMu.Lock()
+	_, changedPending := s.pendingEdits[changedURI]
+	_, dependentPending := s.pendingEdits[dependentURI]
+	s.debounceMu.Unlock()
+	if !changedPending || dependentPending {
+		t.Fatalf("unexpected schedule: changed=%v dependent=%v", changedPending, dependentPending)
 	}
 }
 

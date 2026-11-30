@@ -17,8 +17,8 @@ func TestContractDeclarationsAreNotIdentifierErrors(t *testing.T) {
 	src := `program p
 
 contract Backend:
-	open |(p0, p1: int), p2: string| void
-	shade |(p0, p1, p2: float), p3: int| void
+	open |(p0, p1:int), p2:string| void
+	shade |(p0, p1, p2:float), p3:int| void
 	close || void
 $
 
@@ -26,19 +26,19 @@ struct S:
 	n: int
 $
 
-@ (self S) open |(p0, p1: int), p2: string| void:
+@ (self S) open |(p0, p1:int), p2:string| void do
 	print(p0 + p1)
 $
 
-@ (self S) shade |(p0, p1, p2: float), p3: int| void:
+@ (self S) shade |(p0, p1, p2:float), p3:int| void do
 	print(p0 + p1 + p2)
 $
 
-@ (self S) close || void:
+@ (self S) close || void do
 	print("close")
 $
 
-@ main ||:
+@ main || do
 	s: S = S{n: 1}
 	b: Backend = Backend.from(s)
 	b.open(1, 2, "x")

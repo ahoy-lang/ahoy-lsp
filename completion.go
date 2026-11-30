@@ -16,7 +16,7 @@ import (
 func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) error {
 	var params protocol.CompletionParams
 	if err := json.Unmarshal(req.Params(), &params); err != nil {
-		debugLog.Printf("Failed to unmarshal params in completion.go: %v", err)
+		debugf("Failed to unmarshal params in completion.go: %v", err)
 		return reply(ctx, nil, nil)
 	}
 
@@ -26,6 +26,7 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 	}
 
 	items := []protocol.CompletionItem{}
+	completionTruncated := false
 
 	// Get the current line content from cached lines
 	if int(params.Position.Line) >= len(doc.Lines) || int(params.Position.Line) < 0 {
@@ -33,6 +34,7 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 	}
 
 	currentLine := doc.Lines[params.Position.Line]
+	params.Position.Character = uint32(lspCharacterToByte(currentLine, int(params.Position.Character), doc.PositionEncoding))
 
 	// Additional safety checks
 	if len(currentLine) > maxLineLength {
@@ -228,12 +230,12 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 						// The generated reference now spells these as
 						// `file.copy|...|`, so the loader keys them by the
 						// member name. Older caches key by canonical name.
-						m, ok := stdlibMethods[member]
+						m, ok := stdlibMethod(member)
 						if !ok {
-							m, ok = stdlibMethods[canonical]
+							m, ok = stdlibMethod(canonical)
 						}
 						if !ok {
-							m, ok = stdlibMethods["builtin."+member]
+							m, ok = stdlibMethod("builtin." + member)
 						}
 						if ok {
 							detail = fmt.Sprintf("%s -> %s", m.Params, m.ReturnType)
@@ -276,7 +278,7 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 	if isDotCompletion {
 		line0 := int(params.Position.Line)
 		recvExpr, _ := receiverExprBefore(currentLine, dotPos)
-		resolver := newMemberResolver(doc)
+		resolver := doc.memberResolverSnapshot()
 
 		objectType := resolver.resolve(recvExpr, line0, int(params.Position.Character))
 		if objectType == "" && recvExpr != "" {
@@ -524,11 +526,11 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 				}
 			}
 		}
-		debugLog.Printf("Completion: Found %d visible symbols at line %d, prefix='%s'", len(visibleSymbols), int(params.Position.Line)+1, prefix)
+		debugf("Completion: Found %d visible symbols at line %d, prefix='%s'", len(visibleSymbols), int(params.Position.Line)+1, prefix)
 		for _, sym := range visibleSymbols {
 			if sym.Kind == SymbolKindVariable {
 				if prefix == "" || strings.HasPrefix(sym.Name, prefix) {
-					debugLog.Printf("Completion: Adding variable '%s' (type: %s)", sym.Name, sym.Type)
+					debugf("Completion: Adding variable '%s' (type: %s)", sym.Name, sym.Type)
 					items = append(items, protocol.CompletionItem{
 						Label:  sym.Name,
 						Kind:   protocol.CompletionItemKindVariable,
@@ -583,6 +585,11 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 	if doc.CHeaderGlobal != nil {
 		// Add global C functions (snake_case names)
 		for funcName, cFunc := range doc.CHeaderGlobal.Functions {
+			if len(items) >= maxCompletionItems {
+				completionTruncated = true
+				break
+			}
+
 			snakeName := ahoy.PascalToSnake(funcName)
 			if prefix == "" || strings.HasPrefix(snakeName, prefix) {
 				// Build parameter list
@@ -607,12 +614,22 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 		}
 
 		// Add global C enum VALUES (not enum names)
-		debugLog.Printf("Completion: Checking C enum values, have %d enums, prefix='%s'", len(doc.CHeaderGlobal.Enums), prefix)
+		debugf("Completion: Checking C enum values, have %d enums, prefix='%s'", len(doc.CHeaderGlobal.Enums), prefix)
 		for enumName, enum := range doc.CHeaderGlobal.Enums {
-			debugLog.Printf("Completion: Processing enum %s with %d values", enumName, len(enum.Values))
+			if len(items) >= maxCompletionItems {
+				completionTruncated = true
+				break
+			}
+
+			debugf("Completion: Processing enum %s with %d values", enumName, len(enum.Values))
 			for valueName, value := range enum.Values {
+				if len(items) >= maxCompletionItems {
+					completionTruncated = true
+					break
+				}
+
 				if prefix == "" || strings.HasPrefix(valueName, prefix) {
-					debugLog.Printf("Completion: Adding enum value %s = %d", valueName, value)
+					debugf("Completion: Adding enum value %s = %d", valueName, value)
 					items = append(items, protocol.CompletionItem{
 						Label:  valueName,
 						Kind:   protocol.CompletionItemKindEnumMember,
@@ -624,6 +641,11 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 
 		// Add global C defines
 		for defineName := range doc.CHeaderGlobal.Defines {
+			if len(items) >= maxCompletionItems {
+				completionTruncated = true
+				break
+			}
+
 			if prefix == "" || strings.HasPrefix(defineName, prefix) {
 				items = append(items, protocol.CompletionItem{
 					Label:  defineName,
@@ -635,6 +657,11 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 
 		// Add global C structs (keep exact C name, case-insensitive matching)
 		for structName := range doc.CHeaderGlobal.Structs {
+			if len(items) >= maxCompletionItems {
+				completionTruncated = true
+				break
+			}
+
 			if prefix == "" || strings.HasPrefix(strings.ToLower(structName), strings.ToLower(prefix)) {
 				items = append(items, protocol.CompletionItem{
 					Label:  structName,
@@ -656,6 +683,11 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 
 	if structSymbolTable != nil && structSymbolTable.GlobalScope != nil {
 		for name, sym := range structSymbolTable.GlobalScope.Symbols {
+			if len(items) >= maxCompletionItems {
+				completionTruncated = true
+				break
+			}
+
 			if sym.Kind == SymbolKindStruct {
 				if prefix == "" || strings.HasPrefix(strings.ToLower(name), strings.ToLower(prefix)) {
 					items = append(items, protocol.CompletionItem{
@@ -672,8 +704,9 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 	// clients replace more than the typed prefix (e.g. the preceding dot),
 	// which produced "s..camel_case" style inserts in Zed.
 	if prefix != "" && params.Position.Character >= uint32(len(prefix)) {
-		start := protocol.Position{Line: params.Position.Line, Character: params.Position.Character - uint32(len(prefix))}
-		end := params.Position
+		startByte := int(params.Position.Character) - len(prefix)
+		start := protocol.Position{Line: params.Position.Line, Character: uint32(byteOffsetToLSPCharacter(currentLine, startByte, doc.PositionEncoding))}
+		end := protocol.Position{Line: params.Position.Line, Character: uint32(byteOffsetToLSPCharacter(currentLine, int(params.Position.Character), doc.PositionEncoding))}
 		textEditRange := protocol.Range{Start: start, End: end}
 		for i := range items {
 			if items[i].TextEdit == nil {
@@ -685,12 +718,52 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 		}
 	}
 
+	items, incomplete := finalizeCompletionItems(items)
+	incomplete = incomplete || completionTruncated
 	result := protocol.CompletionList{
-		IsIncomplete: false,
+		IsIncomplete: incomplete,
 		Items:        items,
 	}
 
 	return reply(ctx, result, nil)
+}
+
+const maxCompletionItems = 300
+
+func finalizeCompletionItems(items []protocol.CompletionItem) ([]protocol.CompletionItem, bool) {
+	seen := make(map[string]bool, len(items))
+	unique := make([]protocol.CompletionItem, 0, len(items))
+	for _, item := range items {
+		if seen[item.Label] {
+			continue
+		}
+		seen[item.Label] = true
+		unique = append(unique, item)
+	}
+	priority := func(kind protocol.CompletionItemKind) int {
+		switch kind {
+		case protocol.CompletionItemKindVariable, protocol.CompletionItemKindField, protocol.CompletionItemKindConstant:
+			return 0
+		case protocol.CompletionItemKindFunction, protocol.CompletionItemKindMethod:
+			return 1
+		case protocol.CompletionItemKindStruct, protocol.CompletionItemKindClass, protocol.CompletionItemKindEnumMember:
+			return 2
+		default:
+			return 3
+		}
+	}
+	sort.Slice(unique, func(i, j int) bool {
+		pi, pj := priority(unique[i].Kind), priority(unique[j].Kind)
+		if pi != pj {
+			return pi < pj
+		}
+		return unique[i].Label < unique[j].Label
+	})
+	incomplete := len(unique) > maxCompletionItems
+	if incomplete {
+		unique = unique[:maxCompletionItems]
+	}
+	return unique, incomplete
 }
 
 func isIdentifierChar(ch rune) bool {
