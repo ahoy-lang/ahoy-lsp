@@ -283,8 +283,11 @@ func checkProgramDeclarationPosition(doc *Document) *protocol.Diagnostic {
 	// Check if program declaration is NOT on line 1
 	// Allow empty lines or comments before it
 	firstNonEmptyLine := 0
+	inBlock := false
 	for i, line := range doc.Lines {
-		trimmed := strings.TrimSpace(line)
+		var masked string
+		masked, inBlock = maskBlockCommentLine(line, inBlock)
+		trimmed := strings.TrimSpace(masked)
 		if trimmed != "" && !strings.HasPrefix(trimmed, "?") {
 			firstNonEmptyLine = i
 			break
@@ -3837,8 +3840,11 @@ func checkMissingEqualsInTypedCollections(doc *Document) []protocol.Diagnostic {
 
 	// Regex patterns to find typed collections followed by literals without =
 	// Pattern: array[type] [ or dict<type,type> <
+	inBlock := false
 	for lineNum, line := range doc.Lines {
-		trimmed := strings.TrimSpace(line)
+		var masked string
+		masked, inBlock = maskBlockCommentLine(line, inBlock)
+		trimmed := strings.TrimSpace(masked)
 		if trimmed == "" || strings.HasPrefix(trimmed, "?") {
 			continue
 		}

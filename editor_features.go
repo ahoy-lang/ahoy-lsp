@@ -27,14 +27,24 @@ func (s *Server) handleFoldingRange(ctx context.Context, reply jsonrpc2.Replier,
 			ranges = append(ranges, protocol.FoldingRange{StartLine: uint32(start), EndLine: uint32(end - 1)})
 		}
 	}
-	// Fold consecutive comment blocks as a unit.
+	// Fold consecutive comment blocks as a unit. Block comments are already
+	// one region from `/?` through `?/`, including their interior lines.
+	isCommentStart := func(s string) bool {
+		t := strings.TrimSpace(s)
+		return strings.HasPrefix(t, "?") || strings.HasPrefix(t, "/?")
+	}
+	inBlock := false
 	for i := 0; i < len(doc.Lines); {
-		if !strings.HasPrefix(strings.TrimSpace(doc.Lines[i]), "?") {
+		start := i
+		_, after := maskBlockCommentLine(doc.Lines[i], inBlock)
+		if !inBlock && !isCommentStart(doc.Lines[i]) {
 			i++
+			inBlock = after
 			continue
 		}
-		start := i
-		for i+1 < len(doc.Lines) && strings.HasPrefix(strings.TrimSpace(doc.Lines[i+1]), "?") {
+		inBlock = after
+		for i+1 < len(doc.Lines) && (inBlock || isCommentStart(doc.Lines[i+1])) {
+			_, inBlock = maskBlockCommentLine(doc.Lines[i+1], inBlock)
 			i++
 		}
 		if i > start {

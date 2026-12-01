@@ -8,8 +8,11 @@ import "strings"
 func (doc *Document) buildBlockMatches() {
 	doc.blockMatches = make(map[int]int)
 	stack := make([]int, 0, 32)
+	inBlock := false
 	for lineNum, raw := range doc.Lines {
-		line := strings.TrimSpace(raw)
+		var masked string
+		masked, inBlock = maskBlockCommentLine(raw, inBlock)
+		line := strings.TrimSpace(masked)
 		if line == "" || strings.HasPrefix(line, "?") {
 			continue
 		}
