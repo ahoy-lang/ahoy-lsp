@@ -605,7 +605,8 @@ func (s *Server) revalidateWithProgramNamesContext(ctx context.Context, doc *Doc
 
 	programStructs := ahoy.CollectStructs(methodASTs...)
 	programEnums := ahoy.CollectEnums(methodASTs...)
-	doc.AST, doc.Errors = ahoy.ParseLintWithPathInProgramTypesContext(ctx, doc.Tokens, filePath, names, ahoy.CollectMethods(methodASTs...), programStructs, programEnums)
+	programFunctions := ahoy.CollectFunctions(methodASTs...)
+	doc.AST, doc.Errors = ahoy.ParseLintWithPathInProgramTypesContext(ctx, doc.Tokens, filePath, names, ahoy.CollectMethods(methodASTs...), programStructs, programEnums, programFunctions)
 }
 
 // mergeSymbolTable merges symbols from src into dst. Child scopes are cloned as

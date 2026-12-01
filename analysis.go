@@ -89,7 +89,7 @@ func (s *Server) analyzeDocument(ctx context.Context, doc *Document) {
 		doc.AST, doc.Errors = ahoy.ParseLintWithPathContext(ctx, tokens, filePath)
 	} else {
 		index := s.programContextFor(doc)
-		doc.AST, doc.Errors = ahoy.ParseLintWithPathInProgramTypesContext(ctx, tokens, filePath, index.names, index.methods, index.structs, index.enums)
+		doc.AST, doc.Errors = ahoy.ParseLintWithPathInProgramTypesContext(ctx, tokens, filePath, index.names, index.methods, index.structs, index.enums, index.functions)
 	}
 	doc.Errors = append(lexicalErrors, doc.Errors...)
 	if ctx.Err() != nil || doc.AST == nil {

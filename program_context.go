@@ -32,11 +32,12 @@ const (
 )
 
 type programContextIndex struct {
-	files   map[uri.URI]*ahoy.ASTNode
-	names   []string
-	methods map[string]map[string]*ahoy.MethodEntry
-	structs map[string]*ahoy.StructDefinition
-	enums   map[string]*ahoy.EnumDefinition
+	files     map[uri.URI]*ahoy.ASTNode
+	names     []string
+	methods   map[string]map[string]*ahoy.MethodEntry
+	structs   map[string]*ahoy.StructDefinition
+	enums     map[string]*ahoy.EnumDefinition
+	functions map[string]*ahoy.FunctionSignature
 }
 
 type contextFileData struct {
@@ -430,10 +431,11 @@ func (s *Server) programContextFor(doc *Document) *programContextIndex {
 	}
 
 	index := &programContextIndex{
-		files:   files,
-		methods: ahoy.CollectMethods(asts...),
-		structs: ahoy.CollectStructs(asts...),
-		enums:   ahoy.CollectEnums(asts...),
+		files:     files,
+		methods:   ahoy.CollectMethods(asts...),
+		structs:   ahoy.CollectStructs(asts...),
+		enums:     ahoy.CollectEnums(asts...),
+		functions: ahoy.CollectFunctions(asts...),
 	}
 	for _, ast := range asts {
 		index.names = append(index.names, ahoy.DeclaredNames(ast)...)
