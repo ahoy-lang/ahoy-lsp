@@ -629,6 +629,7 @@ func getBuiltinFunctionHover(funcName string) string {
 		"pid_alive":           "**pid_alive** - Is detached child running\n\nSyntax: `pid_alive|pid|`\n\nReturns: Boolean",
 		"proc_kill":           "**proc_kill** - Terminate detached child\n\nSyntax: `proc_kill|pid|`\n\nReturns: Boolean",
 		"open_folder":         "**open_folder** - Reveal in file manager\n\nSyntax: `open_folder|path|`\n\nReturns: Boolean",
+		"open_file":           "**open_file** - Read a text file into lines\n\nSyntax: `lines, err := os.open_file|path|`\n\nReturns: Lines as array[string], and error (null on success). The file is closed before returning; `loop line in lines do` visits each line.",
 	}
 
 	if doc, ok := builtinFunctions[funcName]; ok {

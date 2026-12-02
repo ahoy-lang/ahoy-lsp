@@ -494,6 +494,7 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 			"pid_alive":           "(pid:int) -> bool",
 			"proc_kill":           "(pid:int) -> bool",
 			"open_folder":         "(path:string) -> bool",
+			"open_file":           "(path:string) -> (array[string], error)",
 		}
 		for funcName, signature := range builtinFuncs {
 			if prefix == "" || strings.HasPrefix(funcName, prefix) {

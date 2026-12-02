@@ -1255,7 +1255,7 @@ var builtinFunctions = []string{
 	"fs_remove", "fs_copy", "fs_rename", "fs_list", "fs_mtime",
 	"fs_read_text", "fs_read_bytes", "fs_write_bytes",
 	"clock_string", "clock_ms", "cwd", "exe_dir",
-	"spawn_detached", "pid_alive", "proc_kill", "open_folder",
+	"spawn_detached", "pid_alive", "proc_kill", "open_folder", "open_file",
 	"exec_capture", "shell_quote", "clipboard_set", "env_get",
 	"sb_new", "sb_add", "sb_add_int", "sb_add_float",
 	"sb_text", "sb_length", "sb_clear", "sb_free", "sb_save",
