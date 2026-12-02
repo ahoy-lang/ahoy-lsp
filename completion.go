@@ -366,11 +366,11 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 
 	// Add keyword completions (only if not dot completion)
 	keywords := []string{
-		"if", "guard", "else", "elif", "then",
+		"when", "guard", "else", "elif", "then",
 		"loop", "in", "to", "do",
 		"func", "return",
 		"switch", "on",
-		"when",
+		"#when", "#elif", "#else",
 		"import", "program",
 		"ahoy",
 		"is", "not", "and", "or",

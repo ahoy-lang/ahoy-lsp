@@ -425,7 +425,7 @@ func nodeMatchesPattern(node *ahoy.ASTNode, pattern string) bool {
 		return node.Type == ahoy.NODE_ASSIGNMENT || node.Type == ahoy.NODE_VARIABLE_DECLARATION
 	case "function":
 		return node.Type == ahoy.NODE_FUNCTION
-	case "if":
+	case "when", "if":
 		return node.Type == ahoy.NODE_IF_STATEMENT
 	case "loop":
 		return node.Type == ahoy.NODE_WHILE_LOOP ||
