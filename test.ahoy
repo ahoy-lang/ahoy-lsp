@@ -33,7 +33,7 @@ $
 
 ? Valid if statement
 x: 42
-when x is 42 then ahoy ("The answer!")$
+if x is 42 then ahoy ("The answer!")$
 
 ? Variables for autocomplete testing
 my_variable: 100
