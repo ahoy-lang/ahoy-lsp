@@ -89,7 +89,13 @@ jobs:
           files: dist/*
           generate_release_notes: true
           body: |
-            First dev-dated release. Tag scheme: `dev-YYYY-MM` + letter for same-month fixes (`dev-2026-11a`).
+            Dev release `dev-2026-12`. Tag scheme: `dev-YYYY-MM` + a letter for
+            same-month fixes (`dev-2026-12a`, `dev-2026-12b`, ...).
 
-            Zed/VSCode point at the `ahoy-lsp` binary for your OS/arch. Rename to `ahoy-lsp` on PATH.
-            Pairs with the `ahoy` compiler release of the same tag (`dev-2026-11`).
+            Zed and VS Code point at the `ahoy-lsp` binary for your OS/arch.
+            Rename it to `ahoy-lsp`, make it executable and put it on `PATH`.
+
+            This release adds source-accurate definition columns, improved
+            member/constant resolution, `os.open_file` completion and hover,
+            and the current `if`/`#if` keyword set. It pairs with the `ahoy`
+            compiler release of the same tag.
