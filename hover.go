@@ -658,16 +658,21 @@ func getMethodHoverForCategory(method, category string) string {
 
 	// Dictionary methods
 	dictMethods := map[string]string{
-		"size":        "**size** - Get number of key-value pairs\n\nSyntax: `dict.size()`\n\nReturns: Integer",
-		"has":         "**has** - Check if key exists\n\nSyntax: `dict.has(key)`\n\nReturns: Boolean",
-		"has_all":     "**has_all** - Check if all keys exist\n\nSyntax: `dict.has_all(keys)`\n\nReturns: Boolean",
-		"keys":        "**keys** - Get array of all keys\n\nSyntax: `dict.keys()`\n\nReturns: Array of strings",
-		"values":      "**values** - Get array of all values\n\nSyntax: `dict.values()`\n\nReturns: Array",
-		"clear":       "**clear** - Remove all entries\n\nSyntax: `dict.clear()`\n\nReturns: Void",
-		"remove":      "**remove** - Delete key-value pair\n\nSyntax: `dict.remove(key)`\n\nReturns: Void",
-		"merge":       "**merge** - Combine with another dict\n\nSyntax: `dict1.merge(dict2)`\n\nReturns: Merged dictionary",
-		"sort":        "**sort** - Sort dict by keys\n\nSyntax: `dict.sort()`\n\nReturns: Sorted dictionary",
-		"stable_sort": "**stable_sort** - Stable sort by keys\n\nSyntax: `dict.stable_sort()`\n\nReturns: Sorted dictionary",
+		"size":               "**size** - Get number of key-value pairs\n\nSyntax: `dict.size()`\n\nReturns: Integer",
+		"has":                "**has** - Check if key exists\n\nSyntax: `dict.has(key)`\n\nReturns: Boolean",
+		"has_all":            "**has_all** - Check if all keys exist\n\nSyntax: `dict.has_all(keys)`\n\nReturns: Boolean",
+		"get":                "**get** - Value or fallback\n\nSyntax: `dict.get(key, default)`\n\nReturns: The value or the default when absent",
+		"delete":             "**delete** - Alias for remove(key)",
+		"keys":               "**keys** - Get array of all keys\n\nSyntax: `dict.keys()`\n\nReturns: Array of strings",
+		"values":             "**values** - Get array of all values\n\nSyntax: `dict.values()`\n\nReturns: Array",
+		"clear":              "**clear** - Remove all entries\n\nSyntax: `dict.clear()`\n\nReturns: Void",
+		"remove":             "**remove** - Delete key-value pair\n\nSyntax: `dict.remove(key)`\n\nReturns: Boolean (true when present)",
+		"merge":              "**merge** - Combine with another dict\n\nSyntax: `dict1.merge(dict2)`\n\nReturns: Merged dictionary",
+		"sort_keys":          "**sort_keys** - Sort dict by keys\n\nSyntax: `dict.sort_keys()`\n\nReturns: Array of keys sorted alphabetically",
+		"sort_values":        "**sort_values** - Sort dict by values\n\nSyntax: `dict.sort_values()`\n\nReturns: Array of values sorted ascending",
+		"sort_keys_by_value": "**sort_keys_by_value** - Keys ordered by value\n\nSyntax: `dict.sort_keys_by_value()`\n\nReturns: Array of keys ordered by their values; reverse() + stats.head() gives the top keys",
+		"sort":               "**sort** - Deprecated alias for sort_keys()\n\nSyntax: `dict.sort()`\n\nReturns: Array of keys sorted alphabetically",
+		"stable_sort":        "**stable_sort** - Deprecated alias for sort_keys()\n\nSyntax: `dict.stable_sort()`\n\nReturns: Array of keys sorted alphabetically",
 	}
 
 	// String methods

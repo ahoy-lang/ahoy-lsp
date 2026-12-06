@@ -589,7 +589,7 @@ func getValidStringMethods() []string {
 func getValidArrayMethods() []string {
 	return []string{
 		"length", "push", "pop", "sort", "sort_strings", "reverse", "contains",
-		"find", "filter", "map", "join", "slice", "total", "has",
+		"find", "filter", "map", "join", "slice", "total", "has", "sort_by",
 		"fill", "shuffle", "pick", "index_of", "reduce", "insert",
 		"append", "erase", "dup", "dupe", "clear", "size",
 		"any", "all", "count_if", "find_index",
@@ -599,8 +599,8 @@ func getValidArrayMethods() []string {
 // getValidDictMethods returns list of valid dict methods
 func getValidDictMethods() []string {
 	return []string{
-		"size", "clear", "has", "has_all", "keys", "values",
-		"remove", "sort", "stable_sort", "merge",
+		"size", "clear", "has", "has_all", "get", "keys", "values",
+		"remove", "delete", "sort", "stable_sort", "merge",
 	}
 }
 

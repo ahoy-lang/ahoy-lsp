@@ -904,7 +904,7 @@ func (st *SymbolTable) walkNode(node *ahoy.ASTNode, depth int) {
 			Kind:   SymbolKindConstant,
 			Type:   constType,
 			Line:   node.Line,
-			Column: 0,
+			Column: node.Column,
 			File:   st.FilePath,
 		}
 		// A constant declared in main is emitted as a global constant, so every

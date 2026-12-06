@@ -346,6 +346,14 @@ When adding an LSP method:
 4. Add unit tests and, for transport behavior, a framed stdio integration test.
 5. Add a benchmark for any whole-document or package-wide work.
 
+## Releases
+
+Tags use the shared `dev-YYYY-MM` scheme (`dev-2026-11a`, `dev-2026-11b`, …);
+`dev-2026-12` is the current release. Release binaries for Linux, Windows and
+macOS (amd64 and arm64) are built against the matching `ahoy` tag and attach
+to [GitHub Releases](https://github.com/ahoy-lang/ahoy-lsp/releases). Rename
+the downloaded binary to `ahoy-lsp`, make it executable, and put it on `PATH`.
+
 ## Links
 
 - [Ahoy repository](https://github.com/ahoy-lang/ahoy)

@@ -37,6 +37,17 @@ func lspCharacterToByte(line string, character int, encoding string) int {
 	return len(line)
 }
 
+// symbolNameByteRange converts a symbol's 1-based parser column into the
+// 0-based byte range of its name for LSP responses (localizeNavigationResult
+// converts byte offsets to the client's encoding afterwards). Symbols
+// produced before columns were tracked carry Column 0 and still point at
+// the line start.
+func symbolNameByteRange(sym *Symbol) (start, end int) {
+	start = maxInt(sym.Column-1, 0)
+	end = start + len(sym.Name)
+	return start, end
+}
+
 func byteOffsetToLSPCharacter(line string, offset int, encoding string) int {
 	if offset < 0 {
 		return 0

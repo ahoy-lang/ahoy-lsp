@@ -822,9 +822,13 @@ func builtinMethodReturn(recvType, methodName string) (string, bool) {
 			return "array[string]", true
 		case "values":
 			return "array", true
+		case "get":
+			return "any", true
 		case "merge", "sort", "stable_sort":
 			return strings.TrimSpace(recvType), true
-		case "clear", "remove":
+		case "remove", "delete":
+			return "bool", true
+		case "clear":
 			return "void", true
 		}
 	}

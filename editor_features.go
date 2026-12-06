@@ -120,11 +120,7 @@ func (s *Server) handleWorkspaceSymbol(ctx context.Context, reply jsonrpc2.Repli
 					line = strings.Split(pf.Content, "\n")
 				}
 			}
-			startCol := sym.Column
-			if startCol < 0 {
-				startCol = 0
-			}
-			endCol := startCol + len(sym.Name)
+			startCol, endCol := symbolNameByteRange(sym)
 			encoding := doc.PositionEncoding
 			if len(line) >= sym.Line {
 				startCol = byteOffsetToLSPCharacter(line[sym.Line-1], startCol, encoding)

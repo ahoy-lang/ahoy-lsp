@@ -919,17 +919,19 @@ func (s *Server) handleDefinition(ctx context.Context, reply jsonrpc2.Replier, r
 		return reply(ctx, nil, nil)
 	}
 
-	// Return the definition location
+	// Return the definition location (cursor lands on the name itself:
+	// symbol columns are 1-based parser columns, LSP characters 0-based).
+	defStart, defEnd := symbolNameByteRange(bestSymbol)
 	location := protocol.Location{
 		URI: targetURI,
 		Range: protocol.Range{
 			Start: protocol.Position{
 				Line:      uint32(bestSymbol.Line - 1),
-				Character: uint32(bestSymbol.Column),
+				Character: uint32(defStart),
 			},
 			End: protocol.Position{
 				Line:      uint32(bestSymbol.Line - 1),
-				Character: uint32(bestSymbol.Column + len(bestSymbol.Name)),
+				Character: uint32(defEnd),
 			},
 		},
 	}
@@ -1050,6 +1052,30 @@ func inferTypeFromExpression(doc *Document, expr string, line int) string {
 	}
 	if typ := doc.memberResolverSnapshot().resolve(expr, line, 0); typ != "" {
 		return typ
+	}
+
+	// Chained calls: resolve the receiver, then the method's return type.
+	// This is what makes `d.sort_values().` offer array completions even
+	// though no variable was declared for the intermediate result.
+	if strings.HasSuffix(expr, ")") {
+		open := matchBalancedBackward(expr, len(expr)-1, '(', ')')
+		if open >= 0 {
+			callee := strings.TrimSpace(expr[:open])
+			if dot := strings.LastIndex(callee, "."); dot >= 0 {
+				recv := strings.TrimSpace(callee[:dot])
+				method := callee[dot+1:]
+				recvType := inferTypeFromExpression(doc, recv, line)
+				if recvType != "" {
+					if ret, ok := builtinMethodReturn(recvType, method); ok && ret != "" {
+						return ret
+					}
+				}
+				// Namespace call: stats.head(...), math.sqrt(...), etc.
+				if m, ok := stdlibMethod(recv + "." + method); ok && m.ReturnType != "" {
+					return m.ReturnType
+				}
+			}
+		}
 	}
 
 	// Simple identifier - look it up directly in the current file first.
