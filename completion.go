@@ -25,7 +25,7 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 		return reply(ctx, protocol.CompletionList{Items: []protocol.CompletionItem{}}, nil)
 	}
 
-	items := []protocol.CompletionItem{}
+	items := make([]protocol.CompletionItem, 0, 64)
 	completionTruncated := false
 
 	// Get the current line content from cached lines
@@ -331,14 +331,7 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 
 		// Built-in container/string methods first, so the most common methods
 		// appear at the top of the list, then user methods and struct fields.
-		switch builtinCategory(objectType) {
-		case "string":
-			items = addStringMethods(items, prefix)
-		case "array":
-			items = addArrayMethods(items, prefix)
-		case "dict":
-			items = addDictMethods(items, prefix)
-		}
+		items = completionContainerMethods(builtinCategory(objectType), prefix, items)
 
 		items = addUserMethods(items, doc, objectType, prefix, false)
 
@@ -365,34 +358,7 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 	}
 
 	// Add keyword completions (only if not dot completion)
-	keywords := []string{
-		"if", "guard", "else", "elif", "then",
-		"loop", "in", "to", "do",
-		"func", "return",
-		"switch", "on",
-		"#if",
-		"import", "program",
-		"ahoy",
-		"is", "not", "and", "or",
-		"break", "skip",
-		"true", "false",
-		"enum", "sum", "struct", "type", "reflect",
-		"int", "float", "string", "bool", "dict", "vector2", "color",
-		"f32", "buffer", "buffer_int", "grow", "to_bytes", "from_bytes", "from_bytes_int", "from_bytes_ok",
-		"sin", "cos", "tan", "asin", "acos", "atan", "atan2", "fmod", "ln", "exp", "time_now",
-		"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64",
-	}
-
-	// Add keyword completions (only if not dot completion)
-	for _, kw := range keywords {
-		if prefix == "" || strings.HasPrefix(kw, prefix) {
-			items = append(items, protocol.CompletionItem{
-				Label:  kw,
-				Kind:   protocol.CompletionItemKindKeyword,
-				Detail: "keyword",
-			})
-		}
-	}
+	items = completionKeywords(prefix, items)
 
 	// Add function completions from symbol table
 	// Use PackageSymbols if available (for multi-file packages), otherwise use regular SymbolTable
@@ -436,75 +402,7 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 		}
 
 		// Add built-in functions
-		builtinFuncs := map[string]string{
-			"read_json":           "(filename:string) -> (AhoyJSON*, error:string)",
-			"write_json":          "(filename:string, json:AhoyJSON*) -> error:string",
-			"ahoy_json_string":    "(json:AhoyJSON*) -> string",
-			"ahoy_json_int":       "(json:AhoyJSON*) -> int",
-			"ahoy_json_number":    "(json:AhoyJSON*) -> float",
-			"ahoy_json_bool":      "(json:AhoyJSON*) -> bool",
-			"ahoy_json_get":       "(json:AhoyJSON*, key:string) -> AhoyJSON*",
-			"ahoy_json_get_index": "(json:AhoyJSON*, index:int) -> AhoyJSON*",
-			"print":               "(value) -> void",
-			"log":                 "(message, file_path:string) -> void",
-			"panic":               "(error) -> void",
-			"sprintf":             "(format:string, ...) -> string",
-			"path_join":           "(a:string, b:string) -> string",
-			"path_parent":         "(path:string) -> string",
-			"path_name":           "(path:string) -> string",
-			"path_ends_with":      "(path:string, suffix:string) -> bool",
-			"fs_exists":           "(path:string) -> bool",
-			"fs_is_dir":           "(path:string) -> bool",
-			"fs_mkdir":            "(path:string) -> bool",
-			"fs_mkdirp":           "(path:string) -> bool",
-			"fs_write":            "(path:string, text:string) -> bool",
-			"fs_remove":           "(path:string) -> bool",
-			"fs_copy":             "(src:string, dst:string) -> bool",
-			"fs_rename":           "(from:string, to:string) -> bool",
-			"fs_list":             "(dir:string) -> array[string]",
-			"fs_mtime":            "(path:string) -> int",
-			"fs_read_text":        "(path:string) -> string",
-			"fs_read_bytes":       "(path:string) -> array[int]",
-			"fs_write_bytes":      "(path:string, bytes:array[int]) -> bool",
-			"exec_capture":        "(cmd:string) -> string",
-			"shell_quote":         "(text:string) -> string",
-			"clipboard_set":       "(text:string) -> void",
-			"env_get":             "(name:string) -> string",
-			"sb_new":              "() -> int",
-			"sb_add":              "(h:int, text:string) -> void",
-			"sb_add_int":          "(h:int, value:int) -> void",
-			"sb_add_float":        "(h:int, value:float) -> void",
-			"sb_text":             "(h:int) -> string",
-			"sb_length":           "(h:int) -> int",
-			"sb_clear":            "(h:int) -> void",
-			"sb_free":             "(h:int) -> void",
-			"sb_save":             "(h:int, path:string) -> bool",
-			"ptr_u8_at":           "(p:any, i:int) -> int",
-			"ptr_set_u8":          "(p:any, i:int, v:int) -> void",
-			"ptr_i32_at":          "(p:any, i:int) -> int",
-			"ptr_set_i32":         "(p:any, i:int, v:int) -> void",
-			"ptr_f32_at":          "(p:any, i:int) -> float",
-			"ptr_set_f32":         "(p:any, i:int, v:float) -> void",
-			"ptr_str_at":          "(p:any, i:int) -> string",
-			"clock_string":        "() -> string",
-			"clock_ms":            "() -> float",
-			"cwd":                 "() -> string",
-			"exe_dir":             "() -> string",
-			"spawn_detached":      "(cmd:string) -> int",
-			"pid_alive":           "(pid:int) -> bool",
-			"proc_kill":           "(pid:int) -> bool",
-			"open_folder":         "(path:string) -> bool",
-			"open_file":           "(path:string) -> (array[string], error)",
-		}
-		for funcName, signature := range builtinFuncs {
-			if prefix == "" || strings.HasPrefix(funcName, prefix) {
-				items = append(items, protocol.CompletionItem{
-					Label:  funcName,
-					Kind:   protocol.CompletionItemKindFunction,
-					Detail: signature,
-				})
-			}
-		}
+		items = completionBuiltinFuncs(prefix, items)
 
 		// Add variables in scope (including local variables). Position-aware
 		// scoping only makes sense in the current file: the merged package
@@ -582,95 +480,9 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 
 	}
 
-	// Add C header functions and enums
+	// Add C header functions/enums/defines/structs from the cached pool.
 	if doc.CHeaderGlobal != nil {
-		// Add global C functions (snake_case names)
-		for funcName, cFunc := range doc.CHeaderGlobal.Functions {
-			if len(items) >= maxCompletionItems {
-				completionTruncated = true
-				break
-			}
-
-			snakeName := ahoy.PascalToSnake(funcName)
-			if prefix == "" || strings.HasPrefix(snakeName, prefix) {
-				// Build parameter list
-				paramList := ""
-				for i, param := range cFunc.Parameters {
-					if i > 0 {
-						paramList += ", "
-					}
-					if param.Name != "" {
-						paramList += param.Name
-					} else {
-						paramList += param.Type
-					}
-				}
-
-				items = append(items, protocol.CompletionItem{
-					Label:  snakeName,
-					Kind:   protocol.CompletionItemKindFunction,
-					Detail: fmt.Sprintf("%s -> %s", paramList, cFunc.ReturnType),
-				})
-			}
-		}
-
-		// Add global C enum VALUES (not enum names)
-		debugf("Completion: Checking C enum values, have %d enums, prefix='%s'", len(doc.CHeaderGlobal.Enums), prefix)
-		for enumName, enum := range doc.CHeaderGlobal.Enums {
-			if len(items) >= maxCompletionItems {
-				completionTruncated = true
-				break
-			}
-
-			debugf("Completion: Processing enum %s with %d values", enumName, len(enum.Values))
-			for valueName, value := range enum.Values {
-				if len(items) >= maxCompletionItems {
-					completionTruncated = true
-					break
-				}
-
-				if prefix == "" || strings.HasPrefix(valueName, prefix) {
-					debugf("Completion: Adding enum value %s = %d", valueName, value)
-					items = append(items, protocol.CompletionItem{
-						Label:  valueName,
-						Kind:   protocol.CompletionItemKindEnumMember,
-						Detail: fmt.Sprintf("C enum value = %d", value),
-					})
-				}
-			}
-		}
-
-		// Add global C defines
-		for defineName := range doc.CHeaderGlobal.Defines {
-			if len(items) >= maxCompletionItems {
-				completionTruncated = true
-				break
-			}
-
-			if prefix == "" || strings.HasPrefix(defineName, prefix) {
-				items = append(items, protocol.CompletionItem{
-					Label:  defineName,
-					Kind:   protocol.CompletionItemKindConstant,
-					Detail: "C define",
-				})
-			}
-		}
-
-		// Add global C structs (keep exact C name, case-insensitive matching)
-		for structName := range doc.CHeaderGlobal.Structs {
-			if len(items) >= maxCompletionItems {
-				completionTruncated = true
-				break
-			}
-
-			if prefix == "" || strings.HasPrefix(strings.ToLower(structName), strings.ToLower(prefix)) {
-				items = append(items, protocol.CompletionItem{
-					Label:  structName,
-					Kind:   protocol.CompletionItemKindStruct,
-					Detail: fmt.Sprintf("C struct %s", structName),
-				})
-			}
-		}
+		items = appendHeaderCompletions(items, prefix, headerGlobalCompletionPool(doc.CHeaderGlobal))
 	}
 
 	// Add user-defined structs (case-insensitive matching)
@@ -732,15 +544,18 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 const maxCompletionItems = 300
 
 func finalizeCompletionItems(items []protocol.CompletionItem) ([]protocol.CompletionItem, bool) {
+	// Dedupe in place (no second full slice) and sort the compacted prefix.
 	seen := make(map[string]bool, len(items))
-	unique := make([]protocol.CompletionItem, 0, len(items))
-	for _, item := range items {
-		if seen[item.Label] {
+	w := 0
+	for i := range items {
+		if seen[items[i].Label] {
 			continue
 		}
-		seen[item.Label] = true
-		unique = append(unique, item)
+		seen[items[i].Label] = true
+		items[w] = items[i]
+		w++
 	}
+	items = items[:w]
 	priority := func(kind protocol.CompletionItemKind) int {
 		switch kind {
 		case protocol.CompletionItemKindVariable, protocol.CompletionItemKindField, protocol.CompletionItemKindConstant:
@@ -753,18 +568,18 @@ func finalizeCompletionItems(items []protocol.CompletionItem) ([]protocol.Comple
 			return 3
 		}
 	}
-	sort.Slice(unique, func(i, j int) bool {
-		pi, pj := priority(unique[i].Kind), priority(unique[j].Kind)
+	sort.Slice(items, func(i, j int) bool {
+		pi, pj := priority(items[i].Kind), priority(items[j].Kind)
 		if pi != pj {
 			return pi < pj
 		}
-		return unique[i].Label < unique[j].Label
+		return items[i].Label < items[j].Label
 	})
-	incomplete := len(unique) > maxCompletionItems
+	incomplete := len(items) > maxCompletionItems
 	if incomplete {
-		unique = unique[:maxCompletionItems]
+		items = items[:maxCompletionItems]
 	}
-	return unique, incomplete
+	return items, incomplete
 }
 
 func isIdentifierChar(ch rune) bool {

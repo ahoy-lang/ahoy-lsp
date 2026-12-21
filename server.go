@@ -138,6 +138,13 @@ type Server struct {
 
 	programIndexMu    sync.Mutex
 	programIndexCache map[string]*programContextIndex
+
+	// Per-file semantic result cache: identical content + identical program
+	// context reuses the parsed AST, semantic diagnostics, inferred types,
+	// symbol table and C header view (undo/reopen, tab switches, repeated
+	// diagnostics requests). Imported files already live in contextCache.
+	fileSemanticMu    sync.Mutex
+	fileSemanticCache map[string]*fileSemanticEntry
 }
 
 // didChangeDebounceDelay is the quiet period after the last edit before the
