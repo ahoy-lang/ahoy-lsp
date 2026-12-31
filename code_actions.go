@@ -41,280 +41,134 @@ func (s *Server) handleCodeAction(ctx context.Context, reply jsonrpc2.Replier, r
 	return reply(ctx, actions, nil)
 }
 
+// fixFromDiagnosticData decodes the structured fix we attach to compiler
+// diagnostics (protocol.Diagnostic.Data). It survives the JSON round-trip
+// through the editor, so fixes are driven by data, never by message text.
+func fixFromDiagnosticData(doc *Document, data interface{}) *ahoy.DiagnosticFix {
+	if data == nil {
+		return nil
+	}
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return nil
+	}
+	var fix ahoy.DiagnosticFix
+	if err := json.Unmarshal(raw, &fix); err != nil || len(fix.Edits) == 0 {
+		return nil
+	}
+	_ = doc
+	return &fix
+}
+
+func validatePosForEdit(doc *Document, line, col int) protocol.Position {
+	if line < 1 {
+		line = 1
+	}
+	if col < 1 {
+		col = 1
+	}
+	lineText := ""
+	if doc != nil && line <= len(doc.Lines) {
+		lineText = doc.Lines[line-1]
+	}
+	enc := "utf-16"
+	if doc != nil && doc.PositionEncoding != "" {
+		enc = doc.PositionEncoding
+	}
+	return protocol.Position{
+		Line:      uint32(line - 1),
+		Character: uint32(byteOffsetToLSPCharacter(lineText, col-1, enc)),
+	}
+}
+
+func codeActionFromFix(doc *Document, diagnostic protocol.Diagnostic, fix *ahoy.DiagnosticFix) []protocol.CodeAction {
+	var edits []protocol.TextEdit
+	for _, e := range fix.Edits {
+		endLine := e.EndLine
+		if endLine == 0 {
+			endLine = e.Line
+		}
+		endCol := e.EndColumn
+		if endCol == 0 {
+			endCol = e.Column
+		}
+		edits = append(edits, protocol.TextEdit{
+			Range: protocol.Range{
+				Start: validatePosForEdit(doc, e.Line, e.Column),
+				End:   validatePosForEdit(doc, endLine, endCol),
+			},
+			NewText: e.Text,
+		})
+	}
+	title := fix.Title
+	if title == "" {
+		title = "Apply fix"
+	}
+	return []protocol.CodeAction{{
+		Title: title,
+		Kind:  protocol.QuickFix,
+		Edit: &protocol.WorkspaceEdit{
+			Changes: map[protocol.DocumentURI][]protocol.TextEdit{
+				doc.URI: edits,
+			},
+		},
+		Diagnostics: []protocol.Diagnostic{diagnostic},
+	}}
+}
+
 func generateQuickFixes(doc *Document, diagnostic protocol.Diagnostic) []protocol.CodeAction {
 	actions := []protocol.CodeAction{}
-
-	// Safety check
-	if doc == nil || doc.SymbolTable == nil {
+	if doc == nil {
 		return actions
 	}
-
-	message := diagnostic.Message
-
-	// Fix misplaced program declaration
-	if strings.Contains(message, "Program declaration must be on the first line") ||
-		(diagnostic.Code == "program-position") {
-		action := createMoveProgramToTopAction(doc, diagnostic)
-		if action != nil {
+	// Structured fixes attached by the compiler (== -> is, && -> and,
+	// missing pipes, did-you-mean replacements, etc.).
+	if fix := fixFromDiagnosticData(doc, diagnostic.Data); fix != nil {
+		actions = append(actions, codeActionFromFix(doc, diagnostic, fix)...)
+	}
+	// Fix misplaced program declaration (LSP-specific diagnostic).
+	if strings.Contains(diagnostic.Message, "Program declaration must be on the first line") ||
+		diagnostic.Code == "program-position" {
+		if action := createMoveProgramToTopAction(doc, diagnostic); action != nil {
 			actions = append(actions, *action)
 		}
 	}
-
-	// Fix missing 'do' keyword
-	if strings.Contains(message, "expected 'do'") || strings.Contains(message, "missing 'do'") {
-		action := protocol.CodeAction{
-			Title: "Add 'do' keyword",
-			Kind:  protocol.QuickFix,
-			Edit: &protocol.WorkspaceEdit{
-				Changes: map[protocol.DocumentURI][]protocol.TextEdit{
-					doc.URI: {
-						{
-							Range: protocol.Range{
-								Start: diagnostic.Range.End,
-								End:   diagnostic.Range.End,
-							},
-							NewText: " do",
-						},
-					},
-				},
-			},
-			Diagnostics: []protocol.Diagnostic{diagnostic},
-		}
-		actions = append(actions, action)
-	}
-
-	// Fix missing 'end' keyword
-	if strings.Contains(message, "expected 'end'") || strings.Contains(message, "missing 'end'") {
-		action := protocol.CodeAction{
-			Title: "Add 'end' keyword",
-			Kind:  protocol.QuickFix,
-			Edit: &protocol.WorkspaceEdit{
-				Changes: map[protocol.DocumentURI][]protocol.TextEdit{
-					doc.URI: {
-						{
-							Range: protocol.Range{
-								Start: protocol.Position{
-									Line:      diagnostic.Range.End.Line + 1,
-									Character: 0,
-								},
-								End: protocol.Position{
-									Line:      diagnostic.Range.End.Line + 1,
-									Character: 0,
-								},
-							},
-							NewText: "end\n",
-						},
-					},
-				},
-			},
-			Diagnostics: []protocol.Diagnostic{diagnostic},
-		}
-		actions = append(actions, action)
-	}
-
-	// Fix missing 'then' keyword
-	if strings.Contains(message, "expected 'then'") || strings.Contains(message, "missing 'then'") {
-		action := protocol.CodeAction{
-			Title: "Add 'then' keyword",
-			Kind:  protocol.QuickFix,
-			Edit: &protocol.WorkspaceEdit{
-				Changes: map[protocol.DocumentURI][]protocol.TextEdit{
-					doc.URI: {
-						{
-							Range: protocol.Range{
-								Start: diagnostic.Range.End,
-								End:   diagnostic.Range.End,
-							},
-							NewText: " then",
-						},
-					},
-				},
-			},
-			Diagnostics: []protocol.Diagnostic{diagnostic},
-		}
-		actions = append(actions, action)
-	}
-
-	// Fix duplicate variable declaration - change : to =
-	if diagnostic.Code == "duplicate-variable-declaration" || strings.Contains(message, "already declared") {
-		// Get the line content
-		line := int(diagnostic.Range.Start.Line)
-		if line >= 0 && line < len(doc.Lines) {
-			lineText := doc.Lines[line]
-			// Find the : and replace with =
-			colonIdx := strings.Index(lineText, ":")
-			if colonIdx >= 0 && colonIdx < len(lineText) {
-				// Check if it's followed by a type (letter or digit)
-				// If so, skip to the next :
-				if colonIdx+1 < len(lineText) && (lineText[colonIdx+1] >= 'A' && lineText[colonIdx+1] <= 'Z' ||
-					lineText[colonIdx+1] >= 'a' && lineText[colonIdx+1] <= 'z') {
-					// This is a type annotation like var:type= , find the = after type
-					equalIdx := strings.Index(lineText[colonIdx:], "=")
-					if equalIdx >= 0 {
-						colonIdx = colonIdx + equalIdx
-					}
-				}
-
-				newText := lineText[:colonIdx] + "=" + lineText[colonIdx+1:]
-				action := protocol.CodeAction{
-					Title: "Change ':' to '=' (reassignment)",
-					Kind:  protocol.QuickFix,
-					Edit: &protocol.WorkspaceEdit{
-						Changes: map[protocol.DocumentURI][]protocol.TextEdit{
-							doc.URI: {
-								{
-									Range: protocol.Range{
-										Start: protocol.Position{Line: uint32(line), Character: 0},
-										End:   protocol.Position{Line: uint32(line), Character: uint32(len(lineText))},
-									},
-									NewText: newText,
-								},
-							},
-						},
-					},
-					Diagnostics: []protocol.Diagnostic{diagnostic},
-				}
-				actions = append(actions, action)
-			}
-		}
-	}
-
-	// Fix missing colon in assignment
-	if strings.Contains(message, "expected ':'") || strings.Contains(message, "missing assignment") {
-		action := protocol.CodeAction{
-			Title: "Add ':' for assignment",
-			Kind:  protocol.QuickFix,
-			Edit: &protocol.WorkspaceEdit{
-				Changes: map[protocol.DocumentURI][]protocol.TextEdit{
-					doc.URI: {
-						{
-							Range:   diagnostic.Range,
-							NewText: ": ",
-						},
-					},
-				},
-			},
-			Diagnostics: []protocol.Diagnostic{diagnostic},
-		}
-		actions = append(actions, action)
-	}
-
-	// Suggest replacing common mistakes (disabled for now to prevent hangs)
-	// This feature was causing performance issues
-	/*
-		if strings.Contains(message, "undefined") {
-			// Extract variable name from message
-			parts := strings.Split(message, "'")
-			if len(parts) >= 2 {
-				undefinedName := parts[1]
-				// Suggest similar variable names
-				suggestions := findSimilarNames(doc.SymbolTable, undefinedName)
-				for _, suggestion := range suggestions {
-					action := protocol.CodeAction{
-						Title: fmt.Sprintf("Did you mean '%s'?", suggestion),
-						Kind:  protocol.QuickFix,
-						Edit: &protocol.WorkspaceEdit{
-							Changes: map[protocol.DocumentURI][]protocol.TextEdit{
-								doc.URI: {
-									{
-										Range:   diagnostic.Range,
-										NewText: suggestion,
-									},
-								},
-							},
-						},
-						Diagnostics: []protocol.Diagnostic{diagnostic},
-					}
-					actions = append(actions, action)
-				}
-			}
-		}
-	*/
-
 	return actions
 }
 
 func generateContextActions(doc *Document, rng protocol.Range) []protocol.CodeAction {
 	actions := []protocol.CodeAction{}
-
-	// Safety checks
 	if doc == nil || doc.Lines == nil {
 		return actions
 	}
-
-	// Get the line content from cached lines
 	if int(rng.Start.Line) >= len(doc.Lines) || int(rng.Start.Line) < 0 {
 		return actions
 	}
-
 	line := doc.Lines[rng.Start.Line]
-
-	// Sanity check line length to prevent issues
-	if len(line) > maxLineLength {
+	if len(line) > maxLineLength || len(line) > maxCodeActionLineLength {
 		return actions
 	}
-
-	// Sanity check line length to prevent issues
-	if len(line) > maxCodeActionLineLength {
-		return actions
-	}
-
-	// Extract function refactoring
-	if strings.Contains(line, "func ") {
-		// Offer to add documentation
+	trimmed := strings.TrimSpace(line)
+	// Offer to document a real Ahoy declaration (`@ name ...`). This
+	// previously matched the removed `func ` keyword and did nothing useful.
+	if strings.HasPrefix(trimmed, "@") {
 		action := protocol.CodeAction{
 			Title: "Add function documentation",
 			Kind:  protocol.Refactor,
 			Edit: &protocol.WorkspaceEdit{
 				Changes: map[protocol.DocumentURI][]protocol.TextEdit{
-					doc.URI: {
-						{
-							Range: protocol.Range{
-								Start: protocol.Position{
-									Line:      rng.Start.Line,
-									Character: 0,
-								},
-								End: protocol.Position{
-									Line:      rng.Start.Line,
-									Character: 0,
-								},
-							},
-							NewText: "? Function description\n",
+					doc.URI: {{
+						Range: protocol.Range{
+							Start: protocol.Position{Line: rng.Start.Line, Character: 0},
+							End:   protocol.Position{Line: rng.Start.Line, Character: 0},
 						},
-					},
+						NewText: "? Function description\n",
+					}},
 				},
 			},
 		}
 		actions = append(actions, action)
 	}
-
-	if strings.Contains(line, " is ") {
-		action := protocol.CodeAction{
-			Title: "Convert 'is' to '=='",
-			Kind:  protocol.Refactor,
-			Edit: &protocol.WorkspaceEdit{
-				Changes: map[protocol.DocumentURI][]protocol.TextEdit{
-					doc.URI: {
-						{
-							Range: protocol.Range{
-								Start: protocol.Position{
-									Line:      rng.Start.Line,
-									Character: 0,
-								},
-								End: protocol.Position{
-									Line:      rng.Start.Line,
-									Character: uint32(len(line)),
-								},
-							},
-							NewText: strings.ReplaceAll(line, " is ", " == "),
-						},
-					},
-				},
-			},
-		}
-		actions = append(actions, action)
-	}
-
 	return actions
 }
 

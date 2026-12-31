@@ -291,6 +291,16 @@ func (s *Server) Handle(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc
 		return s.handleDeclaration(ctx, reply, req)
 	case protocol.MethodTextDocumentFormatting:
 		return s.handleFormatting(ctx, reply, req)
+	case protocol.MethodTextDocumentRangeFormatting:
+		return s.handleRangeFormatting(ctx, reply, req)
+	case protocol.MethodTextDocumentOnTypeFormatting:
+		return s.handleOnTypeFormatting(ctx, reply, req)
+	case protocol.MethodCompletionItemResolve:
+		return s.handleCompletionResolve(ctx, reply, req)
+	case "textDocument/diagnostic":
+		return s.handlePullDiagnostic(ctx, reply, req)
+	case "workspace/diagnostic":
+		return s.handleWorkspaceDiagnostic(ctx, reply, req)
 	case "textDocument/inlayHint":
 		return s.handleInlayHint(ctx, reply, req)
 	case "textDocument/semanticTokens/full":
@@ -351,7 +361,8 @@ func (s *Server) handleInitialize(ctx context.Context, reply jsonrpc2.Replier, r
 				Save:      &protocol.SaveOptions{IncludeText: true},
 			},
 			CompletionProvider: &protocol.CompletionOptions{
-				TriggerCharacters: []string{".", ":"},
+				ResolveProvider:   true,
+				TriggerCharacters: []string{".", ":", "\"", "/"},
 			},
 			SignatureHelpProvider: &protocol.SignatureHelpOptions{
 				TriggerCharacters: []string{"(", "|"},
@@ -373,7 +384,12 @@ func (s *Server) handleInitialize(ctx context.Context, reply jsonrpc2.Replier, r
 			RenameProvider: protocol.RenameOptions{
 				PrepareProvider: true,
 			},
-			DocumentFormattingProvider: true,
+			DocumentFormattingProvider:      true,
+			DocumentRangeFormattingProvider: true,
+			DocumentOnTypeFormattingProvider: &protocol.DocumentOnTypeFormattingOptions{
+				FirstTriggerCharacter: "$",
+				MoreTriggerCharacter:  []string{"\n"},
+			},
 			CodeActionProvider: protocol.CodeActionOptions{
 				CodeActionKinds: []protocol.CodeActionKind{
 					protocol.QuickFix,
@@ -403,6 +419,11 @@ func (s *Server) handleInitialize(ctx context.Context, reply jsonrpc2.Replier, r
 		capabilities["positionEncoding"] = s.positionEncoding
 		capabilities["inlayHintProvider"] = map[string]interface{}{"resolveProvider": false}
 		capabilities["semanticTokensProvider"] = semanticTokensProviderCapability()
+		capabilities["diagnosticProvider"] = map[string]interface{}{
+			"identifier":            "ahoy",
+			"interFileDependencies": true,
+			"workspaceDiagnostics":  true,
+		}
 	}
 
 	return reply(ctx, resultMap, nil)

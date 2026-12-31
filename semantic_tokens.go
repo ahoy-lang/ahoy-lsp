@@ -212,9 +212,10 @@ func (doc *Document) semanticTokenSnapshot() []semanticToken {
 }
 
 func semanticSourceSpan(line string, tok ahoy.Token) (int, int) {
+	// tokenizer columns are 1-based byte offsets into the full line.
 	trimmed := strings.TrimLeft(line, " \t")
 	indent := len(line) - len(trimmed)
-	start := indent + tok.Column - 1
+	start := tok.Column - 1
 	if start < 0 || start > len(line) {
 		start = indent
 	}

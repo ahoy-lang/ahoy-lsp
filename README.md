@@ -12,20 +12,21 @@ extensions.
 
 | Area | Support |
 | --- | --- |
-| Diagnostics | Immediate versioned syntax diagnostics, then full semantic diagnostics; quick fixes and bounded publication |
-| Completion | Context-aware functions, methods, fields, variables, C headers, and stdlib; ranked and capped |
+| Diagnostics | Immediate syntax pass + full compiler diagnostics; push and pull (`textDocument/diagnostic`), workspace diagnostics, stable codes, structured fixes, bounded publication |
+| Completion | Context-aware functions, methods, fields, variables, C headers, stdlib, snippets (function/if/loop/switch/struct), `import "..."` paths; resolve supported; ranked and capped |
 | Hover | Symbol types, signatures, struct fields, methods, C declarations, and stdlib help |
 | Navigation | Definition, declaration, cross-file type definition, references, and call hierarchy |
-| Rename | Scope-aware current-file and same-program rename |
+| Rename | Scope-aware current-file and same-program rename; code actions built from diagnostic fix data |
 | Semantic tokens | Cached full, range, and delta tokens with source-accurate spans |
 | Signature help | Functions, methods, namespaces, and stdlib calls |
 | Outline | Hierarchical functions, types, fields, enum members, and parameters |
 | Editor structure | Folding ranges, document highlights, and selection ranges |
 | Workspace | Workspace symbols, workspace folders, and resolved package files |
-| Formatting | Whole-document formatting through `ahoy.FormatSource` |
-| Inlay hints | Cached block-end labels; type/parameter hints are not implemented yet |
+| Formatting | Whole-document, range and on-type (`$`) formatting through `ahoy.FormatSource` |
+| Inlay hints | Block-end labels, inferred declaration types, and call parameter names |
 | Synchronization | Incremental changes, save notifications, and watched-file refresh when supported |
 | Position encoding | UTF-8 when offered by the client, otherwise UTF-16 |
+| Agent bridge | `ahoy-lsp --mcp` exposes check/format/doc/test and hover/definition/references/rename as MCP tools over stdio |
 
 Stdlib go-to-definition prefers the generated
 `~/.cache/ahoy/ahoy_stdlib.c` reference when available. Compiler-builtins fall
@@ -176,11 +177,17 @@ The extension includes an **Ahoy: Restart Language Server** command.
 # Print version, VCS revision, and resolved executable path
 ahoy-lsp --version
 
-# Validate one file with the same package context used by the LSP
+# Validate one file with the same checks as editor diagnostics (human or JSON)
 ahoy-lsp --validate path/to/file.ahoy
+ahoy-lsp --validate path/to/file.ahoy --json
+ahoy-lsp --validate path/to/file.ahoy --strict   # include and fail on strict lint warnings
+ahoy-lsp --strict                                # server mode: enable compiler lint warnings
 
-# Start the stdio language server
+# Start the stdio language server (LSP)
 ahoy-lsp
+
+# Start the MCP stdio bridge for editor-less agents
+ahoy-lsp --mcp
 ```
 
 For example, the Bell editor entry point can be checked with:
@@ -311,17 +318,18 @@ grep '^replace ahoy' go.mod
 
 ## Current limitations and next steps
 
-The highest-value follow-ups are:
+Implemented in this revision: compiler-driven diagnostics (single source of
+truth), pull and workspace diagnostics, structured fixes and data-driven code
+actions, completion snippets/resolve and import-path completion, range/on-type
+formatting, type and parameter inlay hints, and the `--mcp` agent bridge.
 
-1. Pull diagnostics (`textDocument/diagnostic`) and diagnostic refresh.
-2. Completion-item resolution, richer snippets, and completion tests in Zed.
-3. Real type/parameter inlay hints.
-4. Range formatting and on-type formatting.
-5. Code lenses and more refactoring actions.
-6. Deeper cross-file generic inference and diagnostics for unopened workspace
-   files.
-7. CI benchmark thresholds and a longer automated Zed soak.
-8. Publishing the extensions and replacing the local `ahoy` module dependency
+Remaining follow-ups:
+
+1. Code lenses and stronger extract/refactor actions.
+2. Deeper cross-file generic inference; incremental changed-line parsing.
+3. Completion and formatting tests in Zed/VS Code; CI benchmark thresholds and
+   a longer automated Zed soak.
+4. Publishing the extensions and replacing the local `ahoy` module dependency
    with a versioned module.
 
 ## Development notes
@@ -349,7 +357,7 @@ When adding an LSP method:
 ## Releases
 
 Tags use the shared `dev-YYYY-MM` scheme (`dev-2026-11a`, `dev-2026-11b`, …);
-`dev-2026-12` is the current release. Release binaries for Linux, Windows and
+`dev-2027-01` is the current release. Release binaries for Linux, Windows and
 macOS (amd64 and arm64) are built against the matching `ahoy` tag and attach
 to [GitHub Releases](https://github.com/ahoy-lang/ahoy-lsp/releases). Rename
 the downloaded binary to `ahoy-lsp`, make it executable, and put it on `PATH`.

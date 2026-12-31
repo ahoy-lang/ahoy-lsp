@@ -138,27 +138,32 @@ func shouldIncludeInOutline(sym *Symbol) bool {
 }
 
 func symbolToDocumentSymbol(sym *Symbol) protocol.DocumentSymbol {
+	// Symbol columns are 1-based byte offsets into the full line.
+	charCol := sym.Column - 1
+	if charCol < 0 {
+		charCol = 0
+	}
 	docSymbol := protocol.DocumentSymbol{
 		Name: sym.Name,
 		Kind: symbolKindToProtocol(sym.Kind),
 		Range: protocol.Range{
 			Start: protocol.Position{
 				Line:      uint32(sym.Line - 1),
-				Character: uint32(sym.Column),
+				Character: uint32(charCol),
 			},
 			End: protocol.Position{
 				Line:      uint32(sym.Line - 1),
-				Character: uint32(sym.Column + len(sym.Name)),
+				Character: uint32(charCol + len(sym.Name)),
 			},
 		},
 		SelectionRange: protocol.Range{
 			Start: protocol.Position{
 				Line:      uint32(sym.Line - 1),
-				Character: uint32(sym.Column),
+				Character: uint32(charCol),
 			},
 			End: protocol.Position{
 				Line:      uint32(sym.Line - 1),
-				Character: uint32(sym.Column + len(sym.Name)),
+				Character: uint32(charCol + len(sym.Name)),
 			},
 		},
 	}

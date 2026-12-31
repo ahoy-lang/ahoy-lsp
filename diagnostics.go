@@ -21,6 +21,8 @@ func getSymbolTable(doc *Document) *SymbolTable {
 
 // diagnosticsFromParseErrors converts tokenizer/parser/checker diagnostics into
 // protocol ranges. It is shared by the immediate syntax pass and full lint.
+// The compiler package is the source of truth for these diagnostics: codes,
+// spans and fixes are attached there and merely translated here.
 func diagnosticsFromParseErrors(doc *Document) []protocol.Diagnostic {
 	diagnostics := []protocol.Diagnostic{}
 	if doc == nil {
@@ -35,149 +37,88 @@ func diagnosticsFromParseErrors(doc *Document) []protocol.Diagnostic {
 		if line0 < 0 {
 			line0 = 0
 		}
-		startCol := e.Column - 1
-		if startCol < 0 {
-			startCol = 0
-		}
 		lineText := ""
 		if e.Line > 0 && e.Line <= len(doc.Lines) {
 			lineText = doc.Lines[e.Line-1]
 		}
-		endCol := uint32(len(lineText))
-		if endCol == 0 {
-			endCol = uint32(startCol + 10)
+		startByte := e.Column - 1
+		if startByte < 0 {
+			startByte = 0
 		}
-		diagnostics = append(diagnostics, protocol.Diagnostic{
+		startChar := byteOffsetToLSPCharacter(lineText, startByte, doc.PositionEncoding)
+		endLine0 := line0
+		endChar := byteOffsetToLSPCharacter(lineText, len(lineText), doc.PositionEncoding)
+		if e.EndColumn > 0 {
+			endByte := e.EndColumn - 1
+			if e.EndLine > 0 {
+				endLine0 = e.EndLine - 1
+				endLineText := lineText
+				if e.EndLine <= len(doc.Lines) {
+					endLineText = doc.Lines[e.EndLine-1]
+				}
+				endChar = byteOffsetToLSPCharacter(endLineText, endByte, doc.PositionEncoding)
+			} else {
+				endChar = byteOffsetToLSPCharacter(lineText, endByte, doc.PositionEncoding)
+			}
+			if e.EndColumn <= e.Column && e.EndLine <= e.Line {
+				// Zero-width or backwards span: keep a visible range.
+				endChar = byteOffsetToLSPCharacter(lineText, len(lineText), doc.PositionEncoding)
+				endLine0 = line0
+			}
+		} else if endChar == 0 {
+			endChar = startChar + 10
+		}
+		d := protocol.Diagnostic{
 			Range: protocol.Range{
-				Start: protocol.Position{Line: uint32(line0), Character: uint32(startCol)},
-				End:   protocol.Position{Line: uint32(line0), Character: endCol},
+				Start: protocol.Position{Line: uint32(line0), Character: uint32(startChar)},
+				End:   protocol.Position{Line: uint32(endLine0), Character: uint32(endChar)},
 			},
 			Severity: sev,
 			Source:   "ahoy",
 			Message:  e.Message,
-		})
+		}
+		if e.Code != "" {
+			d.Code = e.Code
+		}
+		if e.Fix != nil && len(e.Fix.Edits) > 0 {
+			d.Data = e.Fix
+		}
+		diagnostics = append(diagnostics, d)
 	}
 	return diagnostics
 }
 
-// collectDiagnostics runs every semantic check for a document and returns the
-// diagnostics an editor should see. It is separate from publishing so tests
-// can exercise the exact set of checks Zed runs.
+// collectDiagnostics returns the diagnostics an editor should see. Compiler
+// diagnostics (from ahoy/pkg, shared with `ahoy check`/`ahoy -lint`) are the
+// source of truth; the extra checks here are hints that exist only in the
+// editor and never contradict the compiler.
 func collectDiagnostics(doc *Document) []protocol.Diagnostic {
 	diagnostics := diagnosticsFromParseErrors(doc)
 
-	// Check for program declaration position
 	if doc.AST != nil {
-		programDiag := checkProgramDeclarationPosition(doc)
-		if programDiag != nil {
+		if programDiag := checkProgramDeclarationPosition(doc); programDiag != nil {
 			diagnostics = append(diagnostics, *programDiag)
 		}
 
-		// Check for const reassignment and variable/const name collisions
 		if doc.SymbolTable != nil {
-			constDiags := checkConstReassignment(doc)
-			diagnostics = append(diagnostics, constDiags...)
-
-			// Check const method calls
-			constMethodDiags := checkConstMethodCalls(doc)
-			diagnostics = append(diagnostics, constMethodDiags...)
-
-			// Check invalid method calls
-			invalidMethodDiags := checkInvalidMethodCalls(doc)
-			diagnostics = append(diagnostics, invalidMethodDiags...)
-
-			// Check return type violations
-			returnDiags := checkReturnTypeViolations(doc)
-			diagnostics = append(diagnostics, returnDiags...)
-
-			// Check enum duplicates
-			enumDiags := checkEnumDuplicates(doc)
-			diagnostics = append(diagnostics, enumDiags...)
-
-			// Check enum name duplicates
-			enumNameDiags := checkEnumNameDuplicates(doc)
-			diagnostics = append(diagnostics, enumNameDiags...)
-
-			// Undefined-name and argument diagnostics come from the shared ahoy
-			// lint pass; duplicating them here repeated whole-AST walks and typo
-			// suggestion scans on every edit.
-			// Check defer free + return conflicts
-			deferReturnDiags := checkDeferFreeReturns(doc)
-			diagnostics = append(diagnostics, deferReturnDiags...)
-
-			// Check for redundant manual defer frees (auto-freed variables)
-			redundantFreeDiags := checkRedundantDeferFrees(doc)
-			diagnostics = append(diagnostics, redundantFreeDiags...)
-
-			// Style hint: prefer `x is A, B` over `x is A or x is B`
-			orChainDiags := checkOrChainHint(doc)
-			diagnostics = append(diagnostics, orChainDiags...)
-
-			// Check for invalid free operations (parameters, stack variables)
-			invalidFreeDiags := checkInvalidFreeOperations(doc)
-			diagnostics = append(diagnostics, invalidFreeDiags...)
-
-			// Check for mismatched return value counts
-			returnCountDiags := checkReturnValueCounts(doc)
-			diagnostics = append(diagnostics, returnCountDiags...)
-
-			// (duplicate-variable returns intentionally unchecked: returning
-			// the same value twice, e.g. `return 1, rad, rad, rad, ...`,
-			// is legitimate tuple construction, not a bug.)
-
-			// Check for type typos
-			typeTypoDiags := checkTypeTypos(doc)
-			diagnostics = append(diagnostics, typeTypoDiags...)
-
-			// Check for duplicate function definitions across package files
-			duplicateFuncDiags := checkDuplicateFunctionDefinitions(doc)
-			diagnostics = append(diagnostics, duplicateFuncDiags...)
-
-			// Check for duplicate variable declarations in the same scope
-			// TEMPORARILY DISABLED - debugging false positives
-			// duplicateVarDiags := checkDuplicateVariableDeclarations(doc)
-			// diagnostics = append(diagnostics, duplicateVarDiags...)
-
-			// Check variable/constant type mismatches
-			typeMismatchDiags := checkTypeMismatches(doc)
-			diagnostics = append(diagnostics, typeMismatchDiags...)
-
-			// Check struct member access and property validation
-			memberAccessDiags := checkStructMemberAccess(doc)
-			diagnostics = append(diagnostics, memberAccessDiags...)
-
-			// Check object literal property assignment
-			objectPropDiags := checkObjectPropertyAssignment(doc)
-			diagnostics = append(diagnostics, objectPropDiags...)
-
-			// Check for wrong access syntax (array vs dict vs object)
-			accessSyntaxDiags := checkAccessSyntax(doc)
-			diagnostics = append(diagnostics, accessSyntaxDiags...)
-
-			// Check for invalid binary operations (string + number, etc.)
-			binaryOpDiags := checkBinaryOperationTypes(doc)
-			diagnostics = append(diagnostics, binaryOpDiags...)
-
-			// Check for unhandled multi-return function calls
-			unhandledReturnDiags := checkUnhandledMultiReturns(doc)
-			diagnostics = append(diagnostics, unhandledReturnDiags...)
-
-			// Check for missing = between typed collections and their values
-			missingEqualsDiags := checkMissingEqualsInTypedCollections(doc)
-			diagnostics = append(diagnostics, missingEqualsDiags...)
-
-			// Check for global scope variables in programs
-			globalVarDiags := checkGlobalScopeVariables(doc)
-			diagnostics = append(diagnostics, globalVarDiags...)
-
-			// Check for duplicate const declarations across program files
-			duplicateConstDiags := checkDuplicateConsts(doc)
-			diagnostics = append(diagnostics, duplicateConstDiags...)
+			// Editor-only hints. Checks the compiler already performs
+			// (undefined names, arity/types, member access, binary ops,
+			// const reassignment, return types, enum duplicates, global
+			// vars, invalid methods) are intentionally NOT duplicated here:
+			// duplicating them let the two tools drift and report different
+			// errors for the same file.
+			diagnostics = append(diagnostics, checkConstMethodCalls(doc)...)
+			diagnostics = append(diagnostics, checkDeferFreeReturns(doc)...)
+			diagnostics = append(diagnostics, checkRedundantDeferFrees(doc)...)
+			diagnostics = append(diagnostics, checkOrChainHint(doc)...)
+			diagnostics = append(diagnostics, checkInvalidFreeOperations(doc)...)
+			diagnostics = append(diagnostics, checkTypeTypos(doc)...)
+			diagnostics = append(diagnostics, checkDuplicateFunctionDefinitions(doc)...)
+			diagnostics = append(diagnostics, checkDuplicateConsts(doc)...)
 		}
 	}
 
 	diagnostics = capPublishedDiagnostics(diagnostics)
-
 	return diagnostics
 }
 

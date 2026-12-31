@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -9,6 +10,8 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+
+	"ahoy"
 
 	"go.lsp.dev/jsonrpc2"
 	"go.lsp.dev/protocol"
@@ -74,7 +77,32 @@ func init() {
 	debugLog = log.New(out, "[ahoy-lsp] ", log.LstdFlags)
 }
 
+// strictLintRequested reports whether --strict/-strict was passed. Advisory
+// lint warnings are opt-in for the compiler too; the LSP default stays quiet.
+func strictLintRequested(args []string) bool {
+	strict := false
+	for _, arg := range args {
+		switch arg {
+		case "--strict", "-strict":
+			strict = true
+		case "--strict=false", "-strict=false", "--strict=0", "-strict=0":
+			strict = false
+		}
+	}
+	return strict
+}
+
 func main() {
+	// Advisory compiler warnings are opt-in via --strict, matching
+	// `ahoy -strict` / `ahoy check --strict`.
+	ahoy.StrictLint = strictLintRequested(os.Args[1:])
+
+	// MCP mode: expose check/format/doc/LSP query tools over stdio for
+	// agents that cannot speak LSP directly.
+	if len(os.Args) > 1 && os.Args[1] == "--mcp" {
+		os.Exit(runMCP())
+	}
+
 	// Check for version mode. This is how to confirm that the command an
 	// editor starts (usually ~/.local/bin/ahoy-lsp) is the freshly built one.
 	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-version") {
@@ -85,10 +113,16 @@ func main() {
 	// Check for CLI validate mode
 	if len(os.Args) > 1 && os.Args[1] == "--validate" {
 		if len(os.Args) < 3 {
-			fmt.Fprintln(os.Stderr, "Usage: ahoy-lsp --validate <file.ahoy>")
+			fmt.Fprintln(os.Stderr, "Usage: ahoy-lsp --validate <file.ahoy> [--json]")
 			os.Exit(1)
 		}
-		runValidate(os.Args[2])
+		jsonOut := false
+		for _, arg := range os.Args[3:] {
+			if arg == "--json" || arg == "-json" {
+				jsonOut = true
+			}
+		}
+		runValidate(os.Args[2], jsonOut)
 		return
 	}
 
@@ -128,14 +162,57 @@ func main() {
 	debugln("Shutting down cleanly")
 }
 
-func runValidate(filename string) {
+// validateRange / validateDiagnostic mirror the `ahoy check --json` schema so
+// scripts can consume `ahoy-lsp --validate --json` with the same parser.
+type validatePos struct {
+	Line   int `json:"line"`
+	Column int `json:"column"`
+}
+
+type validateRange struct {
+	Start validatePos `json:"start"`
+	End   validatePos `json:"end"`
+}
+
+type validateFixEdit struct {
+	Range validateRange `json:"range"`
+	Text  string        `json:"text"`
+}
+
+type validateFix struct {
+	Title string            `json:"title"`
+	Edits []validateFixEdit `json:"edits"`
+}
+
+type validateDiagnostic struct {
+	File     string        `json:"file"`
+	Range    validateRange `json:"range"`
+	Severity string        `json:"severity"`
+	Code     string        `json:"code,omitempty"`
+	Message  string        `json:"message"`
+	Fix      *validateFix  `json:"fix,omitempty"`
+}
+
+type validateSummary struct {
+	Files    int `json:"files"`
+	Errors   int `json:"errors"`
+	Warnings int `json:"warnings"`
+}
+
+type validateReport struct {
+	Schema      int                  `json:"schema"`
+	Command     string               `json:"command"`
+	Summary     validateSummary      `json:"summary"`
+	Diagnostics []validateDiagnostic `json:"diagnostics"`
+}
+
+func runValidate(filename string, jsonOut bool) {
 	// Work with an absolute path: the compiler and import resolver both use
 	// the file's directory as the base for relative imports.
 	if abs, absErr := filepath.Abs(filename); absErr == nil {
 		filename = abs
 	}
 
-	// Read file
 	content, err := os.ReadFile(filename)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error reading file: %v\n", err)
@@ -148,136 +225,90 @@ func runValidate(filename string) {
 	dummyServer.documents[docURI] = doc
 	dummyServer.analyzeDocument(context.Background(), doc)
 
-	// Check syntax errors. Warnings print but do not fail validation: only
-	// fatal diagnostics exit nonzero.
-	fatals := 0
-	for _, err := range doc.Errors {
-		if !err.IsWarning() {
-			fatals++
-		}
-	}
-	if fatals > 0 {
-		fmt.Printf("Found %d syntax error(s) in %s:\n", fatals, filename)
-		for _, err := range doc.Errors {
-			fmt.Printf("  Line %d, Column %d: %s\n", err.Line, err.Column, err.Message)
-		}
-		os.Exit(1)
-	}
-
-	// Show pkg warnings (dupe/move/try) even when no fatals: Zed shows these
-	// via collectDiagnostics, the CLI shows them here.
-	for _, e := range doc.Errors {
-		if e.IsWarning() {
-			fmt.Printf("  Line %d: warning: %s\n", e.Line, e.Message)
-		}
-	}
-
-	if doc.AST == nil {
-		fmt.Printf("✓ No errors found in %s\n", filename)
-		return
-	}
-
-	// Run all diagnostic checks (same as publishDiagnostics)
-	allDiagnostics := []protocol.Diagnostic{}
-
-	// Check const reassignment
-	constDiags := checkConstReassignment(doc)
-	allDiagnostics = append(allDiagnostics, constDiags...)
-
-	// Check const method calls
-	constMethodDiags := checkConstMethodCalls(doc)
-	allDiagnostics = append(allDiagnostics, constMethodDiags...)
-
-	// Check invalid method calls
-	invalidMethodDiags := checkInvalidMethodCalls(doc)
-	allDiagnostics = append(allDiagnostics, invalidMethodDiags...)
-
-	// Check return type violations
-	returnDiags := checkReturnTypeViolations(doc)
-	allDiagnostics = append(allDiagnostics, returnDiags...)
-
-	// Check enum duplicates
-	enumDiags := checkEnumDuplicates(doc)
-	allDiagnostics = append(allDiagnostics, enumDiags...)
-
-	// Check enum name duplicates
-	enumNameDiags := checkEnumNameDuplicates(doc)
-	allDiagnostics = append(allDiagnostics, enumNameDiags...)
-
-	// Check undefined functions
-	undefinedFuncDiags := checkUndefinedFunctions(doc)
-	allDiagnostics = append(allDiagnostics, undefinedFuncDiags...)
-
-	// Check undeclared identifiers
-	undeclaredDiags := checkUndeclaredIdentifiers(doc)
-	allDiagnostics = append(allDiagnostics, undeclaredDiags...)
-
-	// Check function call argument counts
-	argCountDiags := checkFunctionCallArgumentCounts(doc)
-	allDiagnostics = append(allDiagnostics, argCountDiags...)
-
-	// Check function call argument types
-	argTypeDiags := checkFunctionCallArgumentTypes(doc)
-	allDiagnostics = append(allDiagnostics, argTypeDiags...)
-
-	// Check variable/constant type mismatches
-	typeMismatchDiags := checkTypeMismatches(doc)
-	allDiagnostics = append(allDiagnostics, typeMismatchDiags...)
-
-	// Check struct member access
-	memberAccessDiags := checkStructMemberAccess(doc)
-	allDiagnostics = append(allDiagnostics, memberAccessDiags...)
-
-	// Check object literal property assignment
-	objectPropDiags := checkObjectPropertyAssignment(doc)
-	allDiagnostics = append(allDiagnostics, objectPropDiags...)
-
-	// Check type typos
-	typeTypoDiags := checkTypeTypos(doc)
-	allDiagnostics = append(allDiagnostics, typeTypoDiags...)
-
-	// Check access syntax
-	accessSyntaxDiags := checkAccessSyntax(doc)
-	allDiagnostics = append(allDiagnostics, accessSyntaxDiags...)
-
-	// Check binary operation types (string + int, etc.)
-	binaryOpDiags := checkBinaryOperationTypes(doc)
-	allDiagnostics = append(allDiagnostics, binaryOpDiags...)
-
-	// Check for unhandled multi-return function calls
-	unhandledReturnDiags := checkUnhandledMultiReturns(doc)
-	allDiagnostics = append(allDiagnostics, unhandledReturnDiags...)
-
-	// Check for duplicate function definitions across package files
-	duplicateFuncDiags := checkDuplicateFunctionDefinitions(doc)
-	allDiagnostics = append(allDiagnostics, duplicateFuncDiags...)
-
-	// Show warnings (hints for .dupe()/move) and errors. Only errors fail.
-	errorCount := 0
-	warnCount := 0
-	for _, diag := range allDiagnostics {
-		if diag.Severity == protocol.DiagnosticSeverityError {
-			if errorCount == 0 && warnCount == 0 {
-				fmt.Printf("Found validation error(s) in %s:\n", filename)
-			}
-			fmt.Printf("  Line %d: %s\n", diag.Range.Start.Line+1, diag.Message)
+	// The editor path and --validate run exactly the same check set:
+	// compiler diagnostics from ahoy/pkg plus a small set of editor hints.
+	diags := collectDiagnostics(doc)
+	errorCount, warnCount := 0, 0
+	for _, d := range diags {
+		if d.Severity == protocol.DiagnosticSeverityError {
 			errorCount++
-		}
-	}
-	for _, diag := range allDiagnostics {
-		if diag.Severity == protocol.DiagnosticSeverityWarning {
-			if errorCount == 0 && warnCount == 0 {
-				fmt.Printf("Found warning(s) in %s:\n", filename)
-			}
-			fmt.Printf("  Line %d: warning: %s\n", diag.Range.Start.Line+1, diag.Message)
+		} else if d.Severity == protocol.DiagnosticSeverityWarning {
 			warnCount++
 		}
 	}
 
-	if errorCount > 0 {
-		os.Exit(1)
+	if jsonOut {
+		report := validateReport{Schema: 1, Command: "validate", Summary: validateSummary{Files: 1, Errors: errorCount, Warnings: warnCount}}
+		report.Diagnostics = make([]validateDiagnostic, 0, len(diags))
+		for _, d := range diags {
+			sev := "error"
+			if d.Severity == protocol.DiagnosticSeverityWarning {
+				sev = "warning"
+			} else if d.Severity != protocol.DiagnosticSeverityError {
+				sev = "info"
+			}
+			code := ""
+			if s, ok := d.Code.(string); ok {
+				code = s
+			}
+			vd := validateDiagnostic{
+				File:     filename,
+				Severity: sev,
+				Code:     code,
+				Message:  d.Message,
+				Range: validateRange{
+					Start: validatePos{Line: int(d.Range.Start.Line) + 1, Column: int(d.Range.Start.Character) + 1},
+					End:   validatePos{Line: int(d.Range.End.Line) + 1, Column: int(d.Range.End.Character) + 1},
+				},
+			}
+			if fix, ok := d.Data.(*ahoy.DiagnosticFix); ok && fix != nil && len(fix.Edits) > 0 {
+				vf := &validateFix{Title: fix.Title}
+				for _, e := range fix.Edits {
+					el := e.EndLine
+					if el == 0 {
+						el = e.Line
+					}
+					ec := e.EndColumn
+					if ec == 0 {
+						ec = e.Column
+					}
+					vf.Edits = append(vf.Edits, validateFixEdit{
+						Range: validateRange{
+							Start: validatePos{Line: e.Line, Column: e.Column},
+							End:   validatePos{Line: el, Column: ec},
+						},
+						Text: e.Text,
+					})
+				}
+				vd.Fix = vf
+			}
+			report.Diagnostics = append(report.Diagnostics, vd)
+		}
+		data, _ := json.MarshalIndent(report, "", "  ")
+		fmt.Println(string(data))
+		if errorCount > 0 || (ahoy.StrictLint && warnCount > 0) {
+			os.Exit(1)
+		}
+		return
 	}
 
+	for _, d := range diags {
+		sev := "error"
+		if d.Severity == protocol.DiagnosticSeverityWarning {
+			sev = "warning"
+		} else if d.Severity != protocol.DiagnosticSeverityError {
+			sev = "info"
+		}
+		code := ""
+		if s, ok := d.Code.(string); ok && s != "" {
+			code = " [" + s + "]"
+		}
+		fmt.Printf("%s:%d:%d: %s%s: %s\n", filename, d.Range.Start.Line+1, d.Range.Start.Character+1, sev, code, d.Message)
+	}
+	if errorCount > 0 || (ahoy.StrictLint && warnCount > 0) {
+		fmt.Printf("Found %d error(s) and %d warning(s) in %s\n", errorCount, warnCount, filename)
+		os.Exit(1)
+	}
 	if warnCount > 0 {
 		fmt.Printf("✓ No errors found in %s (%d warning(s))\n", filename, warnCount)
 		return

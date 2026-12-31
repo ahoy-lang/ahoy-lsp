@@ -45,6 +45,26 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 		return reply(ctx, protocol.CompletionList{Items: items}, nil)
 	}
 
+	// Import path completion: inside `import "..."`, offer files and
+	// directories relative to the document.
+	if quoteStart, typed, ok := importPathAtCursor(currentLine, int(params.Position.Character)); ok {
+		candidates := importPathCompletions(doc, typed)
+		rng := protocol.Range{
+			Start: protocol.Position{
+				Line:      params.Position.Line,
+				Character: uint32(byteOffsetToLSPCharacter(currentLine, quoteStart, doc.PositionEncoding)),
+			},
+			End: protocol.Position{
+				Line:      params.Position.Line,
+				Character: uint32(byteOffsetToLSPCharacter(currentLine, int(params.Position.Character), doc.PositionEncoding)),
+			},
+		}
+		for i := range candidates {
+			candidates[i].TextEdit = &protocol.TextEdit{Range: rng, NewText: candidates[i].InsertText}
+		}
+		return reply(ctx, protocol.CompletionList{Items: candidates}, nil)
+	}
+
 	// Get the word being typed
 	prefix := ""
 	if params.Position.Character > 0 {
@@ -54,6 +74,19 @@ func (s *Server) handleCompletion(ctx context.Context, reply jsonrpc2.Replier, r
 		}
 		start++
 		prefix = currentLine[start:params.Position.Character]
+	}
+
+	// Snippet completions for the block constructs agents write most. The
+	// literal `$` block terminator is escaped for LSP snippet syntax.
+	prevIsDot := false
+	if int(params.Position.Character) > len(prefix) {
+		prev := int(params.Position.Character) - len(prefix) - 1
+		if prev >= 0 && currentLine[prev] == '.' {
+			prevIsDot = true
+		}
+	}
+	if !prevIsDot && !strings.HasPrefix(strings.TrimSpace(currentLine), "import ") {
+		items = append(items, snippetCompletions(prefix)...)
 	}
 
 	// FIRST: Check if we're typing after a C header namespace prefix (e.g., "rl.")
@@ -863,4 +896,76 @@ func addUserMethods(items []protocol.CompletionItem, doc *Document, recvType str
 		})
 	}
 	return items
+}
+
+// importPathAtCursor reports whether the cursor sits inside the string of an
+// import declaration. It returns the byte offset just after the opening quote
+// and the path typed so far.
+func importPathAtCursor(line string, cursor int) (int, string, bool) {
+	if cursor < 0 || cursor > len(line) {
+		return 0, "", false
+	}
+	trimmed := strings.TrimLeft(line, " \t")
+	if !strings.HasPrefix(trimmed, "import") || (len(trimmed) > 6 && trimmed[6] != ' ' && trimmed[6] != '\t') {
+		return 0, "", false
+	}
+	prefix := line[:cursor]
+	idx := strings.LastIndex(prefix, "import")
+	if idx < 0 {
+		return 0, "", false
+	}
+	rest := prefix[idx+len("import"):]
+	quote := strings.IndexByte(rest, '"')
+	if quote < 0 {
+		return 0, "", false
+	}
+	// A second quote before the cursor means the string is closed; don't
+	// trigger outside it.
+	if strings.IndexByte(rest[quote+1:], '"') >= 0 {
+		return 0, "", false
+	}
+	typed := rest[quote+1:]
+	return idx + len("import") + quote + 1, typed, true
+}
+
+func snippetCompletions(prefix string) []protocol.CompletionItem {
+	defs := []struct {
+		label, detail, insert string
+	}{
+		{
+			label: "function", detail: "@ name |params| ret do ... $",
+			insert: "@ ${1:name} |${2:param:int}| ${3:void} do\n\t$0\n\\$",
+		},
+		{
+			label: "if-block", detail: "if COND then ... $",
+			insert: "if ${1:condition} then\n\t$0\n\\$",
+		},
+		{
+			label: "loop-block", detail: "loop i:0 to n do ... $",
+			insert: "loop ${1:i}:0 to ${2:n} do\n\t$0\n\\$",
+		},
+		{
+			label: "switch-block", detail: "switch x: on ...: ... $",
+			insert: "switch ${1:value}:\n\ton ${2:1}: $0\n\\$",
+		},
+		{
+			label: "struct-block", detail: "struct Name: fields $",
+			insert: "struct ${1:Name}:\n\t${2:field}: ${3:int}\n\\$",
+		},
+	}
+	var out []protocol.CompletionItem
+	lp := strings.ToLower(prefix)
+	for _, d := range defs {
+		if lp != "" && !strings.HasPrefix(strings.ToLower(d.label), lp) {
+			continue
+		}
+		out = append(out, protocol.CompletionItem{
+			Label:            d.label,
+			Kind:             protocol.CompletionItemKindSnippet,
+			Detail:           d.detail,
+			InsertText:       d.insert,
+			InsertTextFormat: protocol.InsertTextFormatSnippet,
+		})
+	}
+	return out
 }
